@@ -18,6 +18,8 @@ checked byte for byte against atlascc's own `reference_eval`.
 | `verify.py` | byte comparison against a `run_ref` dump: `isolated` (teacher-forced per node) or `run` (free-running) |
 | `tests/test_ipt_variants.py` | IPT variants vs npu-model 47b8599 / b97b2f5 and `reference_eval`'s MXU1 chain |
 | `tests/traps.py` | negative controls: near-miss implementations and how many words they change |
+| `dump_all.py` + `refeval/check_all.py` | sharded per-node check: every node evaluated by `reference_eval.evaluate` on a one-node graph fed the executor's values (same decisions, splits and relaxations as `run_ref`), in parallel processes. All nodes matching implies the sequential run matches (induction over source order); minutes instead of hours for a prefix |
+| `dump_nodes.py` + `refeval/check_nodes.py` | the same for chosen nodes |
 
 ## Routes and arithmetic
 
