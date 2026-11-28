@@ -146,6 +146,7 @@ Every other node goes through stock `reference_eval` handlers.
 | (e) 10 chained steps, sequential reference | base | DIAGNOSTIC (prefix K / V) | 22,020 (18,930) | 2,103,634,450 (1,085,652,140) | 0 |
 | (e) prefix + 10 steps, sequential references | base | DIAGNOSTIC | 26,174 (22,555) | 6,621,587,964 (5,355,366,803) | 0 |
 | (e) prefix + 10 steps, per node | p1 | DIAGNOSTIC | 22,544 | 5,353,538,323 | 0 |
+| (d) prefix free-running, sequential reference | p1 | DIAGNOSTIC | 4154 (3625) | 4,517,953,514 (4,269,714,663) | 0 |
 
 The strict denoise rungs use the step capture's own inputs: atlas-torchao's fixture, whose K / V came from torch,
 not from a chip prefix.
