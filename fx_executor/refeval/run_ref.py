@@ -176,15 +176,29 @@ def run(capture: Path, plan_dir: Path, out: Path, inputs_npz: Path | None, stop_
     def observer(node, value):
         key = f"v{len(index)}"
         if isinstance(value, Tensor):
-            values[key] = np.ascontiguousarray(value.raw)
+            values[key] = np.array(value.raw, copy=True, order="C")
             index[node["id"]] = {"key": key, "dtype": value.dtype, "shape": list(value.raw.shape)}
         elif isinstance(value, (tuple, list)) and value and all(isinstance(v, Tensor) for v in value):
             index[node["id"]] = {"keys": []}
             for i, v in enumerate(value):
                 k = f"{key}_{i}"
-                values[k] = np.ascontiguousarray(v.raw)
+                values[k] = np.array(v.raw, copy=True, order="C")
                 index[node["id"]]["keys"].append({"key": k, "dtype": v.dtype, "shape": list(v.raw.shape)})
 
+    routes = {}
+    for node in nodes:
+        if node["op"] != "call_function" or node.get("target") in ("aten.cat.default", "<built-in function getitem>"):
+            continue
+        try:
+            rules = Rules().node_rules(node, {})
+        except ValueError as error:
+            routes[node["id"]] = {"error": str(error)}
+            continue
+        routes[node["id"]] = {"execution": rules.get("execution"), "selected_routes": rules.get("selected_routes"),
+                              "split": rules["_split"][0] if "_split" in rules else None,
+                              "split_routes": sorted(map(list, rules["_split"][1])) if "_split" in rules else None,
+                              "softmax": rules.get("softmax")}
+    used_splits.clear()
     record = {"capture": str(capture), "plan": str(plan_dir), "inputs": str(inputs_npz) if inputs_npz else "capture",
               "functionalize": {k: v for k, v in frecord.items() if k != "synthetic_of"},
               "synthetic_of": frecord["synthetic_of"], "nodes": len(nodes)}
@@ -204,6 +218,7 @@ def run(capture: Path, plan_dir: Path, out: Path, inputs_npz: Path | None, stop_
     np.savez(out / "values.npz", **values)
     (out / "index.json").write_text(json.dumps(index))
     (out / "record.json").write_text(json.dumps(record, indent=1))
+    (out / "routes.json").write_text(json.dumps(routes, indent=0))
     print(json.dumps({k: v for k, v in record.items() if k not in ("routes", "synthetic_of")}, indent=1))
     return record
 
