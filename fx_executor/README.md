@@ -203,6 +203,7 @@ Executor and comparison (GPU, the vla venv):
 | (d) prefix free-running | base prefix | strict | 680 (151) | 511,713,175 (263,474,324) | 0, then both refuse at n697 |
 | (d) prefix, per node | base prefix | DIAGNOSTIC | 3624 | 4,267,902,183 | 0 |
 | (e) 10 chained steps, sequential reference | base | DIAGNOSTIC (prefix K / V) | 22,020 (18,930) | 2,103,634,450 (1,085,652,140) | 0 |
+| (e) prefix + 10 steps, sequential references | base | DIAGNOSTIC | 26,174 (22,555) | 6,621,587,964 (5,355,366,803) | 0 |
 | (e) prefix + 10 steps, per node | p1 | DIAGNOSTIC | 22,544 | 5,353,538,323 | 0 |
 
 The strict denoise rungs use the step capture's own inputs: atlas-torchao's fixture, whose K / V came from torch,
@@ -223,7 +224,8 @@ Notes on scope:
   including vision layer 0's softmax (263,474,324 words).
 * **Per-node checks.** `check_all` feeds every node contiguous `.npy` inputs, so it cannot see `reference_eval`
   refusals that depend on layout (`view` or `clone` of a non-contiguous source). Only a sequential `run_ref` shows
-  those; the base prefix's diagnostic sequential run is `09-ref-prefix-base-DIAG-span96-guarded`.
+  those. The base prefix's diagnostic sequential run (`09-ref-prefix-base-DIAG-span96-guarded`) completed:
+  EXPECTED, 4571 nodes, 3.1 h of CPU numpy.
 * **Anchor to torch.** The strict denoise output against the capture's torch golden: relative RMS 3.5%, cosine
   0.9994 (`04-verify-denoise-base/anchor_vs_torch_golden.json`). This is at quantization-noise level, so the shared
   pieces (`functionalize.py`, the mirrored compositions) show no gross error.
