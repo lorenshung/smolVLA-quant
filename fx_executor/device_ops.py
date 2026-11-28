@@ -24,12 +24,19 @@ EXP_RESTORE_RANGE = (-50, 47)             # AQ/exponent_restoration.py:17-19, th
 
 
 class Device:
-    def __init__(self, variant: str = "b97b2f5", strict_exponents: bool = True):
+    def __init__(self, variant: str = "b97b2f5", strict_exponents: bool = True, softmax_span: int = 80,
+                 guarded_softmax: bool = False):
         from funct_models_ipt.ipt_triton.ipt_triton import VARIANTS
         if variant not in VARIANTS:
             raise ValueError(variant)
         self.variant = variant
         self.strict_exponents = strict_exponents
+        self.softmax_span = softmax_span          # 80 = atlascc's rowspan80; anything else is DIAGNOSTIC
+        self.guarded_softmax = guarded_softmax    # DIAGNOSTIC: atlascc's guarded variant (not the selected route)
+        self.node = None                          # current node id, set by the executor
+        self.pending = []
+        self._checked = set()
+        self.relaxed: dict[str, list[str]] = {}   # node -> strict guards it needed relaxed (diagnostic runs only)
         self.lanes = TritonLanes()
         self.stats: dict[str, int] = {}
 
@@ -42,10 +49,22 @@ class Device:
             a, b = torch.broadcast_tensors(a, b)
         return self.lanes.ew(op, a.contiguous(), None if b is None else b.contiguous())
 
-    @staticmethod
-    def require(ok: torch.Tensor, reason: str):
-        if not bool(ok.all()):
+    defer = False                                 # True: checks are queued and resolved once per phase (flush)
+
+    def require(self, ok: torch.Tensor, reason: str):
+        if self.defer:
+            self.pending.append((self.node, reason, ok.all()))
+        elif not bool(ok.all()):
             raise DomainError(reason)
+
+    def flush(self):
+        """Resolve queued checks; return (node, reason) of the earliest failing one, or None."""
+        pending, self.pending = getattr(self, "pending", []), []
+        if not pending:
+            return None
+        ok = torch.stack([p[2] for p in pending]).cpu()
+        bad = (~ok).nonzero()
+        return None if not len(bad) else pending[int(bad[0])][:2]
 
     # ------------------------------------------------------------------ operand encodings (placed_device.py)
     def operand(self, x) -> torch.Tensor:
@@ -110,6 +129,21 @@ class Device:
         d = self.pointwise("add", [torch.full_like(e, BF16_ONE), e])
         return self.pointwise("div", [w, d])
 
+    GELU_DOMAIN = ((0, 0), (0x2F80, 0x4F80), (0x8000, 0x8000), (0xAF80, 0xCF80))
+
+    def gelu_tanh(self, w):
+        """atlascc GeluTiling (gelu.py:105-126), f32-to-bf16-bounded-tanh-gelu-cube-chop-v1:
+        cube = vcube(x); s = vadd(x, vmul(cube, 0x3D37)); t = vtanh(vmul(s, 0x3F4C));
+        y = vmul(vmul(x, 0x3F00), vadd(0x3F80, t)); input |x| in [2^-32, 2^32] or signed zero."""
+        ok = torch.zeros_like(w, dtype=torch.bool)
+        for lo, hi in self.GELU_DOMAIN:
+            ok |= (w >= lo) & (w <= hi)
+        self.require(ok, "GELU operand leaves the selected BF16 code domain")
+        c = lambda code: torch.full_like(w, code)  # noqa: E731
+        inner = self.ew("mul", self.ew("add", w, self.ew("mul", self.ew("cube", w), c(0x3D37))), c(0x3F4C))
+        y = self.ew("mul", self.ew("mul", w, c(0x3F00)), self.ew("add", c(BF16_ONE), self.ew("tanh", inner)))
+        return self.normal_result(y)
+
     # ------------------------------------------------------------------ reductions (reduction route)
     def reduction_operand(self, w):
         w = self.bounded(w).clone()
@@ -130,23 +164,28 @@ class Device:
         return total
 
     # ------------------------------------------------------------------ masked row softmax (masked_softmax route)
-    def masked_softmax(self, value: torch.Tensor, declared: dict):
+    def masked_softmax(self, value: torch.Tensor, declared: dict, masked: bool = True):
         """placed_device._softmax(masked=True) under the declared rowspan80 domain:
         1. tile t_j (32 wide): kept scores, masked lanes and the pad of the last tile = -32 (0xC200); keep_j 1/0
         2. m = vredmax.row(t_0); m = vmaximum(m, vredmax.row(t_j)), j = 1.. left to right
         3. e_j = vmul(vexp(vsub(t_j, m)), keep_j)
         4. s = vredsum.row(e_0); s = vadd(s, vredsum.row(e_j)) left to right (chop)
         5. r = vrecip(s); p_j = vmul(e_j, r)"""
-        if declared.get("policy") != "bf16-tiled-masked-row-softmax-zero-neginf-v1" or \
-                declared.get("score_domain") != "bf16-row-relative-span80-pad32-v1" or \
-                declared.get("exclusion_bits") != SENTINEL_F32:
+        policy = ("bf16-tiled-masked-row-softmax-zero-neginf-v1" if masked
+                  else "bf16-tiled-row-softmax-ltr-fp32-rne-chop-rcp-lut-v1")
+        if declared.get("policy") != policy or declared.get("score_domain") != "bf16-row-relative-span80-pad32-v1" \
+                or (masked and declared.get("exclusion_bits") != SENTINEL_F32):
             raise DomainError(f"unsupported softmax declaration {declared}")
         if value.dtype != torch.float32:
             raise DomainError("masked softmax implemented for F32 scores (the graph's dtype)")
         w = self.operand(value)
         K = w.shape[-1]
-        keep = bits32(value) != SENTINEL_F32
-        self.require(keep.any(-1), "selected softmax requires a retained key in every row")
+        keep = bits32(value) != SENTINEL_F32 if masked else torch.ones(w.shape, dtype=torch.bool, device=w.device)
+        nonempty = keep.any(-1)
+        if not self.guarded_softmax:
+            self.require(nonempty, "selected softmax requires a retained key in every row")
+        elif not bool(nonempty.all()):
+            self.relaxed.setdefault(self.node, []).append(f"guarded: {int((~nonempty).sum())} empty rows")
         mag, ex = w & 0x7FFF, (w >> 7) & 0xFF
         if K > 1024:
             raise DomainError("rowspan80 softmax requires 1..1024 keys")
@@ -155,7 +194,10 @@ class Device:
         nums = widen(w).double()
         hi = torch.where(keep, nums, torch.tensor(float("-inf"), dtype=torch.float64, device=w.device)).amax(-1)
         lo = torch.where(keep, nums, torch.tensor(float("inf"), dtype=torch.float64, device=w.device)).amin(-1)
-        self.require((hi >= -32) & (hi <= 48) & (hi - lo <= 80), "rowspan80 softmax row maximum/span leaves declared domain")
+        if self.softmax_span != 80 and not bool((~nonempty | (hi - lo <= 80)).all()):
+            self.relaxed.setdefault(self.node, []).append(
+                f"span: {int((nonempty & (hi - lo > 80)).sum())} rows over 80 (max {float((hi - lo)[nonempty].max())})")
+        self.require(~nonempty | ((hi >= -32) & (hi <= 48) & (hi - lo <= self.softmax_span)), "rowspan80 softmax row maximum/span leaves declared domain")
         pad = (-K) % 32
         T = (K + pad) // 32
         tile = torch.where(keep, w, SOFTMAX_PAD)
@@ -171,12 +213,16 @@ class Device:
         mb = m.unsqueeze(-1).expand(*m.shape, K + pad)
         shifted = self.ew("sub", tile, mb)
         off = widen(shifted)
-        self.require(torch.isfinite(off) & (off >= -80) & (off <= 0), "rowspan80 softmax instruction subtraction leaves [-80,0]")
-        e = self.ew("mul", self.ew("exp", shifted), maskw)
+        self.require(torch.isfinite(off) & (off >= -self.softmax_span) & (off <= 0), "rowspan80 softmax instruction subtraction leaves [-80,0]")
+        e = self.ew("exp", shifted)
+        if masked or pad:          # the plain route multiplies only a partial last tile by its column mask
+            e = self.ew("mul", e, maskw)
         sums = self.lanes.row("rsum", e)                            # [..., T]
         s = sums[..., 0].contiguous()
         for j in range(1, T):
             s = self.ew("add", s, sums[..., j])
+        if self.guarded_softmax:              # tiled_softmax.py:240-248: vmaximum(s, 1) before vrecip
+            s = self.ew("pairmax", s, torch.full_like(s, BF16_ONE))
         r = self.ew("rcp", s)
         p = self.ew("mul", e, r.unsqueeze(-1).expand(*r.shape, K + pad))
         return self.pack(p[..., :K].contiguous(), value.dtype)
@@ -212,7 +258,8 @@ class Device:
                 scale = self._scale_exp(mx, rule)
             self.require((scale >= -127) & (scale <= 127), "activation exponent has no exact supported E8M0 scale")
             shift = scale
-        codes = bf16_to_e4m3_bits(w, shift.to(torch.int32)).to(torch.uint8)
+        from .kernels import pack_e4m3
+        codes = pack_e4m3(w, shift.to(torch.int32))        # Chloe's FP8Pack helper (vec_triton._e4m3)
         return codes, scale.to(torch.int32)
 
     @staticmethod
@@ -237,10 +284,16 @@ class Device:
         return scale.reshape(*mag.shape[:-1], 1) if flat else scale
 
     # ------------------------------------------------------------------ MXU1 contractions (already_quantized)
-    def codes_check(self, c: torch.Tensor):
-        """device._codes: E4M3 subnormal codes and 0x7f / 0xff are refused."""
+    def codes_check(self, c: torch.Tensor, constant=False):
+        """device._codes: E4M3 subnormal codes and 0x7f / 0xff are refused. Constant (weight) tensors are checked
+        once per storage."""
         if c.dtype != torch.uint8:
             raise DomainError("code operands must be raw uint8")
+        key = (c.data_ptr(), tuple(c.shape), c._version)
+        if constant and key in self._checked:
+            return
+        if constant:
+            self._checked.add(key)
         ci = c.to(torch.int32)
         e, m = (ci >> 3) & 15, ci & 7
         self.require(~(((e == 0) & (m != 0)) | ((e == 15) & (m == 7))),
@@ -248,32 +301,30 @@ class Device:
 
     def ipt(self, a: torch.Tensor, w: torch.Tensor):
         """[..., M, K] x [..., N, K] codes -> [..., M, N] BF16 readout words (batch looped)."""
-        from funct_models_ipt.ipt_triton import ipt_bits
+        from funct_models_ipt.ipt_triton.ipt_triton import ipt_bits_batched
         batch = torch.broadcast_shapes(a.shape[:-2], w.shape[:-2])
         a3 = a.expand(*batch, *a.shape[-2:]).reshape(-1, *a.shape[-2:])
         w3 = w.expand(*batch, *w.shape[-2:]).reshape(-1, *w.shape[-2:])
-        out = [ipt_bits(a3[i].contiguous(), w3[i].contiguous(), variant=self.variant) for i in range(a3.shape[0])]
+        out = ipt_bits_batched(a3, w3, variant=self.variant)
         self.count("mxu1_k32_instructions_x32x32",
                    a3.shape[0] * -(-a.shape[-2] // 32) * -(-w.shape[-2] // 32) * -(-a.shape[-1] // 32))
-        return torch.stack(out).reshape(*batch, a.shape[-2], w.shape[-2]) & 0xFFFF
+        return out.reshape(*batch, a.shape[-2], w.shape[-2]) & 0xFFFF
 
     def restore(self, words, lhs_exp, rhs_exp):
         """Exponent restoration (AQ/exponent_restoration.py:309-400): (readout * 2^lhs) * 2^rhs, two BF16 vmuls
         by exact powers of two, row (activation) factor first, then the column (weight) factor."""
         for e in (lhs_exp, rhs_exp):
-            bad = (e < EXP_RESTORE_RANGE[0]) | (e > EXP_RESTORE_RANGE[1])
-            if bool(bad.any()):
-                self.count("exponent_outside_direct_route", bad.sum())
-                if self.strict_exponents:
-                    raise DomainError("exponent outside [-50, 47]: atlascc takes the scalar fallback or refuses")
+            if self.strict_exponents:
+                self.require((e >= EXP_RESTORE_RANGE[0]) & (e <= EXP_RESTORE_RANGE[1]),
+                             "exponent outside [-50, 47]: atlascc takes the scalar fallback or refuses")
         lf = ((lhs_exp + 127) << 7).to(torch.int32)
         rf = ((rhs_exp + 127) << 7).to(torch.int32)
         return self.ew("mul", self.ew("mul", words, lf.expand(words.shape)), rf.expand(words.shape))
 
-    def contraction(self, a, ax, b, bx):
+    def contraction(self, a, ax, b, bx, b_constant=False):
         """device._contraction: a [..., M, K], b [..., N, K] codes; ax over rows, bx over b's rows (columns)."""
         self.codes_check(a)
-        self.codes_check(b)
+        self.codes_check(b, constant=b_constant)
         if a.shape[-1] != b.shape[-1]:
             raise DomainError("contraction requires matching K")
         ax = torch.broadcast_to(ax.to(torch.int64), a.shape[:-1] + (1,))

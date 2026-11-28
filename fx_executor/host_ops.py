@@ -19,6 +19,14 @@ import torch
 from .bits import DomainError, bits16, from_bits16, narrow_rne_words
 
 
+def _immediate(ok, reason):
+    if not bool(ok.all()):
+        raise DomainError(reason)
+
+
+require = _immediate          # the executor points this at Device.require (immediate or deferred)
+
+
 def result_dtype(*vals):
     types = {v.dtype for v in vals if isinstance(v, torch.Tensor)}
     if not types:
@@ -41,8 +49,7 @@ def operand(v, dtype, device):
 
 
 def to_bf16_checked(f: torch.Tensor) -> torch.Tensor:
-    if not bool(torch.isfinite(f).all()):
-        raise DomainError("F32-to-BF16 conversion is qualified only for finite source values")
+    require(torch.isfinite(f), "F32-to-BF16 conversion is qualified only for finite source values")
     return from_bits16(narrow_rne_words(f))
 
 
@@ -56,13 +63,12 @@ def bf16_add(a: torch.Tensor, b: torch.Tensor, subtract=False):
     """host._bf16_add: the exact sum with one RNE boundary; NaN and inf - inf refused."""
     wa, wb = bits16(a), bits16(b)
     for w in (wa, wb):
-        if bool(((w & 0x7FFF) > 0x7F80).any()):
-            raise DomainError("source BF16 add/subtract NaN is unqualified")
+        require((w & 0x7FFF) <= 0x7F80, "source BF16 add/subtract NaN is unqualified")
     fa, fb = a.float(), b.float()
     if subtract:
         fb = -fb
-    if bool((torch.isinf(fa) & torch.isinf(fb) & (torch.sign(fa) != torch.sign(fb))).any()):
-        raise DomainError("source BF16 infinity cancellation is unqualified")
+    require(~(torch.isinf(fa) & torch.isinf(fb) & (torch.sign(fa) != torch.sign(fb))),
+            "source BF16 infinity cancellation is unqualified")
     return from_bits16(narrow_rne_words(fa + fb))
 
 

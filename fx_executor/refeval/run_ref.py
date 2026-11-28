@@ -58,15 +58,21 @@ class PlanDecisions(D.SelectedDecisions):
         self._bindings = D._source_provenance(text, bindings=True)
         summary = json.loads((plan_dir / "plan-summary.json").read_text())["masked_softmax"]
         policy = json.loads((capture.parent / "precision-policy.json").read_text())
-        self._declared_softmax = {"policy": policy["masked_softmax"], "score_domain": summary["score_domain"],
-                                  "exclusion_bits": summary["exclusion_bits"]}
+        # The planner's adapter selects one score domain for every softmax region (application.py:1191-1193,
+        # already_quantized_score_domain); masked regions also declare the finite exclusion sentinel.
+        self._declared_softmax = {
+            "source_masked_softmax": {"policy": policy["masked_softmax"], "score_domain": summary["score_domain"],
+                                      "exclusion_bits": summary["exclusion_bits"]},
+            "source_softmax": {"policy": policy["row_softmax"], "score_domain": summary["score_domain"],
+                               "exclusion_bits": None}}
+        self._implementation = {row["id"]: row["implementation"] for row in plan["selected"]}
         self._softmax = {}
         self._synthetic_of = synthetic_of
         self.record = {"schema": "atlas.source_selected_decisions.v1", "plan_digest": plan.get("digest"),
                        "source": "plan_dump (no native compile)", "applied": {}, "splits": {}}
 
     def _softmax_declaration(self, region_id):
-        return {"region": region_id, **self._declared_softmax}
+        return {"region": region_id, **self._declared_softmax[self._implementation[region_id]]}
 
     def rows(self, node_id):
         return self._by_node.get(node_id, [])
@@ -94,10 +100,18 @@ class PlanDecisions(D.SelectedDecisions):
             # SelectedDecisions.node_rules refuses them ("no authenticated arithmetic placement").
             self.record["splits"][node_id] = "layout-only node outside evaluator._HOST_OPS"
             return dict(base)
+        if not routes and rows is not None and (node.get("target") in NO_ROW_HOST or node.get("target") in ADAPTERS):
+            # Constant constructors, integer/Boolean mask arithmetic and copies that the planner folded or kept
+            # with no arithmetic region: no placement exists, so they evaluate as source host operations.
+            self.record["splits"][node_id] = "no plan region: source host operation"
+            return {**base, "execution": "host"}
         return super().node_rules(node, base)
 
 
 LAYOUT_EXTRA = {"aten.expand_as.default", "aten.split.Tensor", "aten.flatten.using_ints"}
+NO_ROW_HOST = {"aten.ones.default", "aten.zeros.default", "aten.arange.default", "aten.new_ones.default",
+               "aten.lift_fresh_copy.default", "aten.detach_.default", "aten.to.device", "aten.add.Tensor",
+               "aten.ge.Scalar", "aten.__and__.Tensor"}
 
 
 # Source operations whose selected rows span host and device, which reference_eval's stage contracts
@@ -129,14 +143,138 @@ def _widen_then_host(target):
     return split
 
 
+def _host_rules(rules):
+    return {k: v for k, v in rules.items() if k not in ("execution", "selected_routes", "_split")}
+
+
+def _layer_norm_split(args, kwargs, rules):
+    """aten.layer_norm as model2MLIR's build_layer_norm_body (decompositions.py:1681-1783) under the plan's
+    routes: widen x, w, b (exact); mean = device tiled sum / N (host f32_div); cen = x - mean (host); sq = cen*cen
+    (host); var = device tiled sum(sq) / N (host); rstd = rsqrt(var + eps) (host f32_add, device vrecip(vsqrt));
+    out = ((cen * rstd) * w) + b (host); narrow RNE (device exact cast)."""
+    from atlas_mlir_native.reference_eval.evaluator import _convert
+    x, shape, w, b = args[:4]
+    eps = args[4] if len(args) > 4 else kwargs.get("eps", 1e-5)
+    if list(shape) != [x.raw.shape[-1]] or w is None or b is None:
+        raise ValueError("split layer_norm supports one trailing axis with weight and bias")
+    hr = _host_rules(rules)
+    xw, ww, bw = (_convert(v, "f32") for v in (x, w, b))
+    mean = _mean_split([xw, [-1], True], {}, rules)
+    cen = host.call("aten.sub.Tensor", [xw, mean], {}, hr)
+    var = _mean_split([host.call("aten.mul.Tensor", [cen, cen], {}, hr), [-1], True], {}, rules)
+    ve = host.call("aten.add.Tensor", [var, float(eps)], {}, hr)
+    rtl = placed_device._rtl(rules, ("sqrt", "rcp"))
+    rstd = placed_device._pack(placed_device._pointwise(rtl, "rsqrt", [placed_device._operand(ve)]), "f32")
+    out = host.call("aten.mul.Tensor", [host.call("aten.mul.Tensor", [cen, rstd], {}, hr), ww], {}, hr)
+    return _convert(host.call("aten.add.Tensor", [out, bw], {}, hr), x.dtype)
+
+
+GELU_DOMAIN = ((0, 0), (0x2F80, 0x4F80), (0x8000, 0x8000), (0xAF80, 0xCF80))
+
+
+def _gelu_split(args, kwargs, rules):
+    """tanh GELU as atlascc's GeluTiling (gelu.py:105-126): input narrowed to BF16 (admitted |x| in
+    [2^-32, 2^32] or signed zero, gelu.py:43-52), then cube = vcube(x); s = vadd(x, vmul(cube, 0x3D37));
+    t = vtanh(vmul(s, 0x3F4C)); y = vmul(vmul(x, 0x3F00), vadd(0x3F80, t)) (vadd: FP32 then chop), widened.
+    Built from npu_model RtlNumerics (b97b2f5), whose cube/tanh tables are checked against the pinned commit."""
+    approximate = kwargs.get("approximate", args[1] if len(args) > 1 else "none")
+    if approximate != "tanh":
+        raise ValueError("device GELU is the tanh form only")
+    value = args[0]
+    bits = placed_device._operand(value)
+    ok = np.zeros(bits.shape, bool)
+    for lo, hi in GELU_DOMAIN:
+        ok |= (bits >= lo) & (bits <= hi)
+    if not ok.all():
+        raise ValueError("GELU operand leaves the selected BF16 code domain")
+    rtl = placed_device._rtl(rules)
+    root = str(Path(sys.modules["npu_model.configs.numerics"].__file__).parents[2])
+    for name in ("cube", "tanh"):
+        if (Path(root) / f"npu_model/configs/data/{name}.bin.gz").read_bytes() != placed_device._pinned_table(root, name):
+            raise ValueError("device unary table differs from pinned model: " + name)
+    t = placed_device._torch_bf16
+    c = lambda code: t(np.full(bits.shape, code, np.uint16))  # noqa: E731
+    x = t(bits)
+    inner = rtl.mul(rtl.add(x, rtl.mul(rtl.unary("cube", x), c(0x3D37))), c(0x3F4C))
+    y = rtl.mul(rtl.mul(x, c(0x3F00)), rtl.add(c(0x3F80), rtl.unary("tanh", inner)))
+    return placed_device._pack(placed_device._normal_result(placed_device._bits(y)), value.dtype)
+
+
+def _where_split(args, kwargs, rules):
+    """where(cond, x, scalar): device scalar_broadcast gathers and a host predicate select; no arithmetic.
+    host.call evaluates the source select."""
+    return host.call("aten.where.ScalarOther", args, kwargs, _host_rules(rules))
+
+
 SPLITS = {
+    ("aten.layer_norm.default", frozenset({("accelerator", "source_exact_float_device"),
+                                           ("accelerator", "source_pointwise_math"), ("accelerator", "source_reduction"),
+                                           ("host", "source_float_arithmetic")})): _layer_norm_split,
+    ("aten.gelu.default", frozenset({("accelerator", "source_exact_float_device"),
+                                     ("accelerator", "source_pointwise_math")})): _gelu_split,
+    ("aten.where.ScalarOther", frozenset({("accelerator", "source_scalar_broadcast"),
+                                          ("host", "source_predicate")})): _where_split,
     ("aten.mul.Tensor", frozenset({("accelerator", "source_exact_float_device"), ("host", "source_float_arithmetic")})):
         _widen_then_host("aten.mul.Tensor"),
     ("aten.mean.dim", frozenset({("accelerator", "source_reduction"), ("host", "source_float_arithmetic")})): _mean_split,
 }
 
 
-def run(capture: Path, plan_dir: Path, out: Path, inputs_npz: Path | None, stop_after: str | None, splits=True):
+def _index_adapter(args, kwargs, rules):
+    """aten.index.Tensor (no reference_eval handler): advanced indexing, a pure gather of source words."""
+    from atlas_mlir_native.reference_eval.evaluator import _tensor
+    value, indices = _tensor(args[0]), args[1]
+    if kwargs or any(i is not None and (not isinstance(i, Tensor) or i.dtype not in ("i64", "i32")) for i in indices):
+        raise ValueError("index adapter supports integer index tensors only")
+    key = tuple(slice(None) if i is None else i.raw for i in indices)
+    return Tensor(np.ascontiguousarray(value.raw[key]), value.dtype)
+
+
+def _to_device_adapter(args, kwargs, rules):
+    """aten.to.device to bool from F32 (evaluator._convert has no such conversion): x != 0 (NaN is True)."""
+    value = args[0]
+    dtype = str(args[2]).removeprefix("torch.") if len(args) > 2 else None
+    if value.dtype == "f32" and dtype == "bool":
+        return Tensor(value.raw.view(np.float32) != 0, "bool")
+    return host.call("aten.to.device", args, kwargs, _host_rules(rules))
+
+
+ADAPTERS = {"aten.index.Tensor": _index_adapter, "aten.to.device": _to_device_adapter}
+
+
+def relax_softmax_span(limit: int, guarded: bool = False):
+    """DIAGNOSTIC: placed_device._softmax with its rowspan80 span bound (exact span <= 80, shifted scores in
+    [-80, 0]) raised to `limit`, by asserted text substitutions in its own source; nothing else changes.
+    atlascc's rowspan96 domain uses the same bound of 96 but is not admitted by reference_eval.
+    guarded: atlascc's guarded masked softmax (tiled_softmax.py:240-248, empty_rows_zero): rows with no kept key
+    are admitted (domain checks apply to nonempty rows) and the denominator is floored with vmaximum(s, 1)."""
+    import inspect
+    import textwrap
+    src = textwrap.dedent(inspect.getsource(placed_device._softmax))
+    subs = [("units(a) - units(b) > (80 << 133)", f"units(a) - units(b) > ({limit} << 133)"),
+            ("(offsets < -80) | (offsets > 0)", f"(offsets < -{limit}) | (offsets > 0)")]
+    if guarded:
+        subs += [("    if not np.all(np.any(keep, axis=-1)):\n        raise ValueError(\"selected softmax requires a retained key in every row\")\n",
+                  "    nonempty = np.any(keep, axis=-1)\n"),
+                 ("np.any((maximum < -32) | (maximum > 48))", "np.any(((maximum < -32) | (maximum > 48)) & nonempty)"),
+                 ("    reciprocal = rtl.unary(\"rcp\", denominator)",
+                  "    denominator = rtl.maximum(denominator, _torch_bf16(np.full(_bits(denominator).shape, 0x3f80, np.uint16)))\n"
+                  "    reciprocal = rtl.unary(\"rcp\", denominator)")]
+    for old, new in subs:
+        if src.count(old) != 1:
+            raise RuntimeError("placed_device._softmax source differs from the audited text: " + old)
+        src = src.replace(old, new)
+    namespace = dict(vars(placed_device))
+    exec(compile(src, f"<relaxed _softmax span {limit}>", "exec"), namespace)
+    placed_device._softmax = namespace["_softmax"]
+    return subs
+
+
+DIAGNOSTIC = {}
+
+
+def run(capture: Path, plan_dir: Path, out: Path, inputs_npz: Path | None, stop_after: str | None, splits=True,
+        routes_only=False):
     receipt = digest(capture / "capture_receipt.json")
     root, nodes, auth = capture_sources(capture, receipt_sha256=receipt)
     nodes, frecord = functionalize(nodes)
@@ -161,6 +299,10 @@ def run(capture: Path, plan_dir: Path, out: Path, inputs_npz: Path | None, stop_
             if splits and key in SPLITS:
                 used_splits[node["id"]] = key[0]
                 return {**base, "_split": key, "authenticated_placement": True}
+            if splits and node.get("target") in ADAPTERS:
+                used_splits[node["id"]] = "adapter:" + node["target"]
+                rules = decisions.node_rules(node, base)
+                return {**rules, "_adapter": node["target"]}
             return decisions.node_rules(node, base)
 
     original_call = __import__("atlas_mlir_native.reference_eval.evaluator", fromlist=["_call"])._call
@@ -168,10 +310,16 @@ def run(capture: Path, plan_dir: Path, out: Path, inputs_npz: Path | None, stop_
     def call(target, args, kwargs, rules=None):
         if rules and "_split" in rules:
             return SPLITS[rules["_split"]](args, kwargs, rules)
+        if rules and "_adapter" in rules:
+            return ADAPTERS[rules["_adapter"]](args, kwargs, rules)
         return original_call(target, args, kwargs, rules)
 
     import atlas_mlir_native.reference_eval.evaluator as E
     E._call = call
+    original_unsupported = E._unsupported
+    # evaluator._unsupported refuses targets with no reference_eval handler before any rules apply; only the
+    # ADAPTERS targets (index.Tensor) are admitted past it, and they are then evaluated by their adapter.
+    E._unsupported = lambda node: None if node.get("target") in ADAPTERS else original_unsupported(node)
 
     def observer(node, value):
         key = f"v{len(index)}"
@@ -197,11 +345,18 @@ def run(capture: Path, plan_dir: Path, out: Path, inputs_npz: Path | None, stop_
         routes[node["id"]] = {"execution": rules.get("execution"), "selected_routes": rules.get("selected_routes"),
                               "split": rules["_split"][0] if "_split" in rules else None,
                               "split_routes": sorted(map(list, rules["_split"][1])) if "_split" in rules else None,
-                              "softmax": rules.get("softmax")}
+                              "softmax": rules.get("softmax"), "adapter": rules.get("_adapter")}
     used_splits.clear()
+    if routes_only:
+        out.mkdir(parents=True, exist_ok=False)
+        (out / "routes.json").write_text(json.dumps(routes, indent=0))
+        print(json.dumps({"routes": len(routes), "errors": sum("error" in v for v in routes.values())}))
+        return {"status": "EXPECTED"}
     record = {"capture": str(capture), "plan": str(plan_dir), "inputs": str(inputs_npz) if inputs_npz else "capture",
               "functionalize": {k: v for k, v in frecord.items() if k != "synthetic_of"},
-              "synthetic_of": frecord["synthetic_of"], "nodes": len(nodes)}
+              "synthetic_of": frecord["synthetic_of"], "nodes": len(nodes),
+              "output_node": next(n["id"] for n in nodes if n["op"] == "output"),
+              "diagnostic_mode": DIAGNOSTIC or None}
     t0 = time.time()
     try:
         result = evaluate(nodes, constants, inputs, base_rules(), observer=observer, decisions=Rules())
@@ -231,5 +386,12 @@ if __name__ == "__main__":
     ap.add_argument("--inputs", type=Path)
     ap.add_argument("--stop-after")
     ap.add_argument("--no-splits", action="store_true", help="use reference_eval's decisions alone")
+    ap.add_argument("--routes-only", action="store_true", help="write routes.json and stop")
+    ap.add_argument("--diag-softmax-span", type=int, help="DIAGNOSTIC: raise the rowspan80 span bound to this")
+    ap.add_argument("--diag-guarded-softmax", action="store_true", help="DIAGNOSTIC: guarded empty rows (p = 0)")
     a = ap.parse_args()
-    sys.exit(0 if run(a.capture, a.plan, a.out, a.inputs, a.stop_after, not a.no_splits)["status"] == "EXPECTED" else 1)
+    if a.diag_softmax_span or a.diag_guarded_softmax:
+        DIAGNOSTIC.update(softmax_span=a.diag_softmax_span or 80, guarded_softmax=a.diag_guarded_softmax,
+                          substitutions=relax_softmax_span(a.diag_softmax_span or 80, a.diag_guarded_softmax))
+        print("DIAGNOSTIC softmax", DIAGNOSTIC)
+    sys.exit(0 if run(a.capture, a.plan, a.out, a.inputs, a.stop_after, not a.no_splits, a.routes_only)["status"] == "EXPECTED" else 1)

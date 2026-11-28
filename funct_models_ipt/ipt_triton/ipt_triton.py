@@ -93,11 +93,15 @@ def _bf16_to_e4m3(bits, se):
 
 
 @triton.jit
-def ipt_kernel(A, W, SEED, SE, OUT, M, N, K, T, sam, swn, som,
+def ipt_kernel(A, W, SEED, SE, OUT, M, N, K, T, sam, swn, som, sab, swb, sob,
                OUT_E4M3: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, V: tl.constexpr, NORM: tl.constexpr,
                PZERO: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
+    pid_b = tl.program_id(2).to(tl.int64)          # batch (attention heads); strides 0 for a single matrix
+    A += pid_b * sab
+    W += pid_b * swb
+    OUT += pid_b * sob
     rm = pid_m * BM + tl.arange(0, BM)
     rn = pid_n * BN + tl.arange(0, BN)
     rk = tl.arange(0, V)
@@ -178,8 +182,28 @@ def ipt_bits(a_codes: torch.Tensor, w_codes: torch.Tensor, b_codes: torch.Tensor
     se = torch.as_tensor(scale_exp, dtype=torch.int32, device=dev).expand(N).contiguous()
     out = torch.empty(M, N, dtype=torch.int32, device=dev)
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, 32))
-    ipt_kernel[grid](a, w, seed, se, out, M, N, K, T, a.stride(0), w.stride(0), out.stride(0),
+    ipt_kernel[grid](a, w, seed, se, out, M, N, K, T, a.stride(0), w.stride(0), out.stride(0), 0, 0, 0,
                      OUT_E4M3=bool(out_e4m3), BM=block_m, BN=32, V=vec_len, **VARIANTS[variant])
+    return out
+
+
+def ipt_bits_batched(a_codes: torch.Tensor, w_codes: torch.Tensor, variant: str = "numba", block_m: int = 2,
+                     vec_len: int = 32) -> torch.Tensor:
+    """[B, M, K] x [B, N, K] uint8 codes -> [B, M, N] int32 BF16 readout words, no bias, BF16 pop: ipt_bits on each
+    batch entry, in one launch (grid axis 2)."""
+    if variant not in VARIANTS:
+        raise ValueError(f"variant {variant!r}: one of {sorted(VARIANTS)}")
+    a = a_codes.contiguous().view(torch.uint8) if a_codes.dtype != torch.uint8 else a_codes.contiguous()
+    w = w_codes.contiguous().view(torch.uint8) if w_codes.dtype != torch.uint8 else w_codes.contiguous()
+    B, M, K = a.shape
+    N = w.shape[1]
+    T = (K + vec_len - 1) // vec_len
+    seed = torch.zeros(N, dtype=torch.int32, device=a.device)
+    out = torch.empty(B, M, N, dtype=torch.int32, device=a.device)
+    grid = (triton.cdiv(M, block_m), triton.cdiv(N, 32), B)
+    ipt_kernel[grid](a, w, seed, seed, out, M, N, K, T, a.stride(1), w.stride(1), out.stride(1),
+                     a.stride(0), w.stride(0), out.stride(0),
+                     OUT_E4M3=False, BM=block_m, BN=32, V=vec_len, **VARIANTS[variant])
     return out
 
 

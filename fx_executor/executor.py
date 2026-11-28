@@ -97,12 +97,14 @@ def _args(args, kwargs, names, defaults=None):
 
 
 class Executor:
-    def __init__(self, capture: Path, routes: Path | dict, device="cuda", variant="b97b2f5", strict_exponents=True):
+    def __init__(self, capture: Path, routes: Path | dict, device="cuda", variant="b97b2f5", strict_exponents=True,
+                 softmax_span=80, guarded_softmax=False):
         self.capture = Path(capture)
         self.device = torch.device(device)
         self.nodes, self.frecord = load_graph(self.capture)
         self.routes = json.loads(Path(routes).read_text()) if not isinstance(routes, dict) else routes
-        self.dev = Device(variant=variant, strict_exponents=strict_exponents)
+        self.dev = Device(variant=variant, strict_exponents=strict_exponents, softmax_span=softmax_span,
+                          guarded_softmax=guarded_softmax)
         self.constants = None
 
     # ------------------------------------------------------------------ inputs
@@ -117,8 +119,33 @@ class Executor:
         raise KeyError(f"missing constant for {node['id']}")
 
     # ------------------------------------------------------------------ one node
+    @property
+    def diagnostic(self):
+        """Non-default domain relaxations in effect (empty: strict, atlascc's admitted domains)."""
+        d = {}
+        if self.dev.softmax_span != 80:
+            d["softmax_span"] = self.dev.softmax_span
+        if self.dev.guarded_softmax:
+            d["guarded_softmax"] = True
+        if not self.dev.strict_exponents:
+            d["exponent_range_unchecked"] = True
+        return d
+
+    def downstream(self, seeds):
+        """Nodes whose value depends on any seed node (the seeds included)."""
+        from .functionalize import _refs
+        hit = set(seeds)
+        owner = {r["id"]: n["id"] for n in self.nodes for r in n.get("results", []) if "id" in r}
+        for n in self.nodes:
+            if n["id"] in hit:
+                continue
+            if any(owner.get(r, r) in hit for r in _refs([n.get("args"), n.get("kwargs")], [])):
+                hit.add(n["id"])
+        return hit
+
     def call(self, node, args, kwargs):
         t = node["target"]
+        self.dev.node = node["id"]
         route = self.routes.get(node["id"], {})
         if "error" in route:
             raise DomainError("reference decisions refuse this node: " + route["error"])
@@ -129,6 +156,17 @@ class Executor:
             return self.mean_split(args, kwargs)
         if split == "aten.mul.Tensor":
             return H.binary("mul", args[0], args[1])
+        if split == "aten.layer_norm.default":
+            return self.layer_norm_split(args, kwargs)
+        if split == "aten.gelu.default":
+            if kwargs.get("approximate", args[1] if len(args) > 1 else "none") != "tanh":
+                raise DomainError("device GELU is the tanh form only")
+            x = args[0]
+            return self.dev.pack(self.dev.gelu_tanh(self.dev.operand(x)), x.dtype)
+        if split == "aten.where.ScalarOther":
+            return self.layout("aten.where.ScalarOther", args, kwargs)
+        if route.get("adapter") in ("aten.index.Tensor", "aten.to.device"):
+            return self.layout(route["adapter"], args, kwargs)
         if split is not None:
             raise DomainError(f"no executor adapter for split {split}")
         if t in (QLINEAR, QCONV, QK, PV, QACT):
@@ -167,7 +205,7 @@ class Executor:
             lead = xc.shape[:-1]
             a = xc.reshape(-1, xc.shape[-1])
             ax = torch.broadcast_to(xe.to(torch.int64), xc.shape[:-1] + (1,)).reshape(-1, 1)
-            words = d.contraction(a, ax, wc, we).reshape(*lead, wc.shape[0])
+            words = d.contraction(a, ax, wc, we, b_constant=True).reshape(*lead, wc.shape[0])
             out = from_bits16(words)
             if t == QCONV:
                 B, oh, ow = vals[7:]
@@ -190,11 +228,11 @@ class Executor:
                 raise DomainError("conflicting exact-float numerical routes")
             return self.exact_float(t, args, kwargs)
         if t in SOFTMAX or "source_masked_softmax" in routes or "source_softmax" in routes:
-            if routes != ["source_masked_softmax"] or t not in SOFTMAX:
+            if routes not in (["source_masked_softmax"], ["source_softmax"]) or t not in SOFTMAX:
                 raise DomainError(f"softmax route {routes} for {t}")
             if args[1] not in (-1, args[0].dim() - 1) or len(args) > 2 and args[2] not in (None, False) or kwargs:
                 raise DomainError("selected softmax requires the final axis and no dtype modifier")
-            return d.masked_softmax(args[0], route.get("softmax") or {})
+            return d.masked_softmax(args[0], route.get("softmax") or {}, masked=routes == ["source_masked_softmax"])
         if t in BINARY and BINARY[t] in ("add", "sub", "mul", "div"):
             if kwargs.get("alpha", 1) != 1 or kwargs.get("rounding_mode") is not None:
                 raise DomainError("placed-device scalar modifier is unqualified")
@@ -222,8 +260,8 @@ class Executor:
             if dtype == torch.bfloat16 and all(isinstance(a, torch.Tensor) for a in args):
                 return H.bf16_add(*torch.broadcast_tensors(*args), subtract=t == "aten.sub.Tensor")
             ops = [H.operand(a, dtype, self.device) for a in args]
-            if any(not bool(torch.isfinite(o).all()) for o in ops):
-                raise DomainError("exact-float nonfinite F32 arithmetic is unqualified")
+            for o in ops:
+                self.dev.require(torch.isfinite(o), "exact-float nonfinite F32 arithmetic is unqualified")
             return H.pack((torch.add if t == "aten.add.Tensor" else torch.sub)(*ops), dtype)
         if t == "aten.neg.default":
             x = args[0]
@@ -244,6 +282,21 @@ class Executor:
         if keep:
             total = total.unsqueeze(-1)
         return H.binary("div", from_bits16(total).float(), x.shape[-1])
+
+    def layer_norm_split(self, args, kwargs):
+        """model2MLIR build_layer_norm_body under the plan's routes (see refeval/run_ref._layer_norm_split)."""
+        x, shape, w, b = args[:4]
+        eps = args[4] if len(args) > 4 else kwargs.get("eps", 1e-5)
+        if list(shape) != [x.shape[-1]] or w is None or b is None:
+            raise DomainError("split layer_norm supports one trailing axis with weight and bias")
+        xw, ww, bw = (convert(v, torch.float32) for v in (x, w, b))
+        mean = self.mean_split([xw, [-1], True], {})
+        cen = H.binary("sub", xw, mean)
+        var = self.mean_split([H.binary("mul", cen, cen), [-1], True], {})
+        ve = H.binary("add", var, float(eps))
+        rstd = self.dev.pack(self.dev.pointwise("rsqrt", [self.dev.operand(ve)]), torch.float32)
+        out = H.binary("add", H.binary("mul", H.binary("mul", cen, rstd), ww), bw)
+        return convert(out, x.dtype)
 
     # ------------------------------------------------------------------ layout and casts (no arithmetic)
     def layout(self, t, args, kwargs):
@@ -275,6 +328,8 @@ class Executor:
         if t == "aten.expand_as.default":
             return x.expand_as(args[1])
         if t in ("aten.contiguous.default", "aten.clone.default"):
+            if isinstance(x, torch.Tensor) and x.dim() == 0:
+                return x.clone()
             return x.contiguous().clone()
         if t in ("aten.detach.default", "aten.alias.default", "aten.lift_fresh_copy.default", "aten.detach_.default"):
             return x
@@ -292,6 +347,32 @@ class Executor:
             return tuple(torch.split(x, args[1], dim=args[2] if len(args) > 2 else 0))
         if t == "aten.flatten.using_ints":
             return x.flatten(args[1] if len(args) > 1 else 0, args[2] if len(args) > 2 else -1)
+        if t in ("aten.ones.default", "aten.zeros.default", "aten.full.default", "aten.new_ones.default"):
+            shape = args[1] if t == "aten.new_ones.default" else args[0]
+            dt = tdtype(kwargs["dtype"]) if kwargs.get("dtype") else (x.dtype if t == "aten.new_ones.default"
+                                                                      else torch.float32)
+            fill = args[1] if t == "aten.full.default" else (0 if t == "aten.zeros.default" else 1)
+            return H.pack(torch.full(tuple(shape), float(fill), dtype=torch.float32, device=self.device), dt) \
+                if dt in (torch.float32, torch.bfloat16) else torch.full(tuple(shape), fill, dtype=dt, device=self.device)
+        if t == "aten.arange.default":
+            dt = tdtype(kwargs["dtype"]) if kwargs.get("dtype") else torch.int64
+            if dt != torch.int64:
+                raise DomainError("arange: int64 only")
+            return torch.arange(args[0], dtype=torch.int64, device=self.device)
+        if t == "aten.to.device":
+            dt = tdtype(args[2]) if len(args) > 2 and args[2] is not None else x.dtype
+            if x.dtype == torch.float32 and dt == torch.bool:
+                return x != 0
+            return convert(x, dt)
+        if t == "aten.index.Tensor":
+            key = tuple(slice(None) if i is None else i for i in args[1])
+            return x[key].contiguous()
+        if t == "aten.where.ScalarOther":
+            dt = H.result_dtype(args[1])
+            out = torch.where(args[0], H.operand(args[1], dt, self.device), H.operand(args[2], dt, self.device))
+            return H.pack(out, dt)
+        if t == "aten.__and__.Tensor":
+            return torch.bitwise_and(args[0], args[1])
         if t == "aten.dropout.default":
             if args[2] is not False:
                 raise DomainError("training dropout is unqualified")
@@ -299,11 +380,44 @@ class Executor:
         raise DomainError(f"no executor handler for {t}")
 
     # ------------------------------------------------------------------ run
-    def run(self, inputs=None, supplied: Path | None = None, observer=None, stop_after=None):
-        """Execute every node. observer(node, value) sees each result. Returns (outputs, env)."""
+    def last_uses(self):
+        if getattr(self, "_last", None) is None:
+            from .functionalize import _refs
+            owner = {r["id"]: n["id"] for n in self.nodes for r in n.get("results", []) if "id" in r}
+            last = {}
+            for i, n in enumerate(self.nodes):
+                for r in _refs([n.get("args"), n.get("kwargs")], []):
+                    last[owner.get(r, r)] = i
+            self._last = {}
+            for nid, i in last.items():
+                self._last.setdefault(i, []).append(nid)
+        return self._last
+
+    def run(self, inputs=None, supplied: Path | None = None, observer=None, stop_after=None, defer=False,
+            keep_env=True):
+        """Execute every node. observer(node, value) sees each result. Returns (outputs, env).
+        defer: queue domain checks and resolve them once at the end (the earliest failing node is still the one
+        reported). keep_env=False frees each value after its last use."""
+        self.dev.defer = defer
+        H.require = self.dev.require
+        try:
+            return self._run(inputs, supplied, observer, stop_after, keep_env)
+        finally:
+            failed = self.dev.flush()
+            self.dev.defer = False
+            if failed is not None:
+                nid = failed[0]
+                node = next((n for n in self.nodes if n["id"] == nid), {"target": "?"})
+                raise NodeError(nid, node.get("target"), DomainError(failed[1]))
+
+    def _run(self, inputs, supplied, observer, stop_after, keep_env):
         if inputs is None:
             inputs = load_inputs(self.capture, self.nodes, self.device, supplied)
+        self.dev.relaxed = {}
         env = {}
+        done = []
+        self._results = getattr(self, "_results", None) or {
+            n["id"]: [r["id"] for r in n.get("results", []) if "id" in r] for n in self.nodes}
         out = None
         for node in self.nodes:
             try:
@@ -331,6 +445,11 @@ class Executor:
                 observer(node, value)
             if stop_after is not None and node["id"] == stop_after:
                 break
+            if not keep_env:
+                for nid in self.last_uses().get(len(done), ()):
+                    for k in [nid, *self._results.get(nid, ())]:
+                        env.pop(k, None)
+            done.append(node["id"])
         return out, env
 
 

@@ -106,6 +106,19 @@ def kind(node, routes):
     return f"{node.get('target') if node['op'] == 'call_function' else node['op']} [{route}]"
 
 
+def split_rows(rows, ex):
+    """strict-verified vs diagnostic-only: nodes that needed a relaxed guard and everything depending on them."""
+    diag_nodes = ex.downstream(ex.dev.relaxed) if ex.dev.relaxed else set()
+    out = {}
+    for name, sel in (("strict_verified", lambda r: r["id"] not in diag_nodes),
+                      ("diagnostic_only", lambda r: r["id"] in diag_nodes)):
+        rs = [r for r in rows if sel(r)]
+        out[name] = {"nodes": len(rs), "words": int(sum(r["words"] for r in rs)),
+                     "mismatched_words": int(sum(r["bad"] for r in rs))}
+    out["relaxed_nodes"] = dict(ex.dev.relaxed)
+    return out
+
+
 def summarize(rows, ref, ex, t0, extra):
     per = defaultdict(lambda: {"nodes": 0, "words": 0, "mismatches": 0})
     first = None
@@ -127,6 +140,7 @@ def summarize(rows, ref, ex, t0, extra):
            "ok": total_bad == 0 and not problems and not missing,
            "seconds": time.time() - t0, "variant": ex.dev.variant, "device_stats": ex.dev.stats,
            "reference": str(ref.dir), "reference_status": ref.record.get("status"),
+           "diagnostic_mode": ex.diagnostic or None, "split": split_rows(rows, ex),
            "per_kind": dict(sorted(per.items())), **extra}
     return out
 
@@ -136,7 +150,8 @@ def isolated(ex: Executor, ref: Reference, only=None):
     rows = []
     from .executor import load_inputs
     inputs = load_inputs(ex.capture, ex.nodes, ex.device)
-    for node in ex.nodes:
+    last = max(i for i, n in enumerate(ex.nodes) if n["id"] in ref.index)     # a --stop-after reference ends early
+    for node in ex.nodes[:last + 1]:
         if only and node["id"] not in only:
             continue
         if node["op"] == "placeholder":       # weights and phase inputs, as the executor loads them
@@ -194,23 +209,37 @@ def main():
     ap.add_argument("--stop-after")
     ap.add_argument("--inputs", type=Path)
     ap.add_argument("--variant", default="b97b2f5")
+    ap.add_argument("--diag-softmax-span", type=int, default=80, help="DIAGNOSTIC: softmax span bound (atlascc: 80)")
+    ap.add_argument("--diag-guarded-softmax", action="store_true", help="DIAGNOSTIC: guarded empty softmax rows")
     a = ap.parse_args()
     t0 = time.time()
     ref = Reference(a.ref)
-    ex = Executor(a.capture, a.routes or a.ref / "routes.json", variant=a.variant)
+    ex = Executor(a.capture, a.routes or a.ref / "routes.json", variant=a.variant, softmax_span=a.diag_softmax_span,
+                  guarded_softmax=a.diag_guarded_softmax)
+    if ex.diagnostic:
+        print("DIAGNOSTIC MODE (not atlascc's admitted domains):", ex.diagnostic, flush=True)
     extra = {"mode": a.mode, "capture": str(a.capture)}
     if a.mode == "isolated":
         rows = isolated(ex, ref)
         res = summarize(rows, ref, ex, t0, extra)
     else:
         rows, error, secs = free_run(ex, ref, a.stop_after, a.inputs)
+        agreement = None
+        if ref.record.get("status") == "REFUSED":
+            agreement = bool(error) and rows[-1]["id"] == ref.record.get("node_id")
+            if agreement:                    # both refuse at the same node: agreement, not a problem
+                rows[-1] = {**rows[-1], "problem": None, "kind": rows[-1]["kind"] + " [both refuse]"}
         if a.stop_after:
             # only the nodes up to the stop point are expected
             order = [n["id"] for n in ex.nodes]
             cut = order.index(a.stop_after)
             ref.index = {k: v for k, v in ref.index.items() if k in set(order[:cut + 1])}
         res = summarize(rows, ref, ex, t0, {**extra, "executor_error": error, "run_seconds": secs,
-                                            "stop_after": a.stop_after})
+                                            "stop_after": a.stop_after, "refusal_agreement": agreement,
+                                            "reference_refusal": {k: ref.record.get(k) for k in ("node_id", "reason")}
+                                            if ref.record.get("status") == "REFUSED" else None})
+        if agreement is False:
+            res["ok"] = False
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(res, indent=1))
     print(json.dumps({k: v for k, v in res.items() if k != "per_kind"}, indent=1))
