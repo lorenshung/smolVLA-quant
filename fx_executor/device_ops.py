@@ -15,7 +15,7 @@ import torch
 from funct_models_vector.torch_port.vec_torch import bf16_to_e4m3_bits
 from funct_models_vector.torch_port.vec_triton import TritonLanes
 
-from .bits import DomainError, bits16, bits32, from_bits16, narrow_rne_words, widen
+from .bits import DomainError, bits16, bits32, const, from_bits16, narrow_rne_words, widen
 
 BF16_ONE = 0x3F80
 SOFTMAX_PAD = 0xC200                     # -32: masked lanes and the pad of a partial last tile
@@ -36,6 +36,7 @@ class Device:
         self.node = None                          # current node id, set by the executor
         self.pending = []
         self._checked = set()
+        self.track_relaxed = True                 # off for CUDA-graph capture (tracking reads values on the host)
         self.relaxed: dict[str, list[str]] = {}   # node -> strict guards it needed relaxed (diagnostic runs only)
         self.lanes = TritonLanes()
         self.stats: dict[str, int] = {}
@@ -78,7 +79,7 @@ class Device:
                 return narrow_rne_words(x)
             raise DomainError("placed-device arithmetic requires BF16 or F32 source operands")
         if isinstance(x, (int, float)) and not isinstance(x, bool):
-            return narrow_rne_words(torch.tensor([float(x)], dtype=torch.float32))[0]
+            return narrow_rne_words(const(float(x), torch.float32, "cuda"))
         raise DomainError("placed-device operand must be a floating tensor or source scalar")
 
     def bounded(self, w, positive=False, exponential=False):
@@ -184,7 +185,7 @@ class Device:
         nonempty = keep.any(-1)
         if not self.guarded_softmax:
             self.require(nonempty, "selected softmax requires a retained key in every row")
-        elif not bool(nonempty.all()):
+        elif self.track_relaxed and not bool(nonempty.all()):
             self.relaxed.setdefault(self.node, []).append(f"guarded: {int((~nonempty).sum())} empty rows")
         mag, ex = w & 0x7FFF, (w >> 7) & 0xFF
         if K > 1024:
@@ -192,9 +193,9 @@ class Device:
         self.require(~(keep & (((mag != 0) & (ex < 8)) | (ex == 255))),
                      "rowspan80 softmax requires finite normal/signed-zero scores")
         nums = widen(w).double()
-        hi = torch.where(keep, nums, torch.tensor(float("-inf"), dtype=torch.float64, device=w.device)).amax(-1)
-        lo = torch.where(keep, nums, torch.tensor(float("inf"), dtype=torch.float64, device=w.device)).amin(-1)
-        if self.softmax_span != 80 and not bool((~nonempty | (hi - lo <= 80)).all()):
+        hi = torch.where(keep, nums, float("-inf")).amax(-1)
+        lo = torch.where(keep, nums, float("inf")).amin(-1)
+        if self.softmax_span != 80 and self.track_relaxed and not bool((~nonempty | (hi - lo <= 80)).all()):
             self.relaxed.setdefault(self.node, []).append(
                 f"span: {int((nonempty & (hi - lo > 80)).sum())} rows over 80 (max {float((hi - lo)[nonempty].max())})")
         self.require(~nonempty | ((hi >= -32) & (hi <= 48) & (hi - lo <= self.softmax_span)), "rowspan80 softmax row maximum/span leaves declared domain")
@@ -244,7 +245,7 @@ class Device:
         if mode == "static":
             if not -127 <= int(static_exp) <= 127:
                 raise DomainError("activation exponent has no exact supported E8M0 scale")
-            scale = torch.tensor(int(static_exp), dtype=torch.int32, device=x.device)
+            scale = const(int(static_exp), torch.int32, x.device)
             shift = scale
         else:
             vals = widen(w)

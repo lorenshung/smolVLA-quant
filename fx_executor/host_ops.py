@@ -16,7 +16,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from .bits import DomainError, bits16, from_bits16, narrow_rne_words
+from .bits import DomainError, bits16, const, from_bits16, narrow_rne_words
 
 
 def _immediate(ok, reason):
@@ -44,8 +44,8 @@ def operand(v, dtype, device):
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise DomainError("host arithmetic operand must be a tensor or source scalar")
     if dtype in (torch.float32, torch.bfloat16):
-        return torch.tensor(np.float32(v), device=device)
-    return torch.tensor(v, device=device)
+        return const(np.float32(v).item(), torch.float32, device)       # float32 by RNE, as np.float32
+    return const(v, torch.int64 if isinstance(v, int) else None, device)
 
 
 def to_bf16_checked(f: torch.Tensor) -> torch.Tensor:

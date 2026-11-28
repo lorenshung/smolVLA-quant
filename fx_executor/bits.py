@@ -69,3 +69,16 @@ def from_numpy_raw(raw: np.ndarray, dtype: str, device) -> torch.Tensor:
     if dtype == "f32":
         return torch.from_numpy(raw.view(np.int32).copy()).to(device).view(torch.float32)
     return torch.from_numpy(raw.copy()).to(device)
+
+
+_CONST: dict = {}
+
+
+def const(value, dtype: torch.dtype, device) -> torch.Tensor:
+    """A cached 0-d device constant (value converted as torch.tensor would). Cached so a CUDA-graph capture never
+    issues a host-to-device copy; callers must not write to it."""
+    key = (repr(value), dtype, str(device))
+    t = _CONST.get(key)
+    if t is None:
+        t = _CONST[key] = torch.tensor(value, dtype=dtype, device=device)
+    return t

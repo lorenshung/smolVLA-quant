@@ -394,12 +394,17 @@ class Executor:
         return self._last
 
     def run(self, inputs=None, supplied: Path | None = None, observer=None, stop_after=None, defer=False,
-            keep_env=True):
+            keep_env=True, flush=True):
         """Execute every node. observer(node, value) sees each result. Returns (outputs, env).
         defer: queue domain checks and resolve them once at the end (the earliest failing node is still the one
         reported). keep_env=False frees each value after its last use."""
         self.dev.defer = defer
         H.require = self.dev.require
+        if not flush:                          # CUDA-graph capture: the caller resolves self.dev.pending later
+            try:
+                return self._run(inputs, supplied, observer, stop_after, keep_env)
+            finally:
+                self.dev.defer = False
         try:
             return self._run(inputs, supplied, observer, stop_after, keep_env)
         finally:

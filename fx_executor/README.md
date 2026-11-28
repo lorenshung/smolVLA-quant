@@ -32,9 +32,49 @@ checked byte for byte against atlascc's own `reference_eval`.
 | `float_arithmetic` (host) | IEEE f32 RNE ops in eager torch; BF16 + BF16 adds exact then RNE |
 | `exact_float_device` casts / adds | exact widening, RNE narrowing of finite values, f32 adds |
 
-The IPT variant is switchable (`--variant`): `b97b2f5` (default; the npu-model commit `reference_eval` pins),
-`model47` (npu-model 47b8599, the name in atlascc's MXU1 policy) or `numba` (the audited lane model). On the base
-denoise step all three give identical words (no tile total cancels below 8 bits).
+The IPT variant is switchable (`--variant`). The three differ only in how one K32 instruction converts its 32-bit
+anchor-aligned total to BF16:
+
+| variant | short totals (< 8 significant bits) | BF16 underflow | what it is |
+|---|---|---|---|
+| `numba` | normalised | the lane model's signed underflow tail (can give -0) | Chloe's audited lane model (`ipt_numba`), = npu-model after 19caa5c except the signed zero |
+| `model47` | not normalised (low bits used as the mantissa) | +0 | npu-model 47b8599, the commit atlascc's MXU1 policy name ("model47") refers to |
+| `b97b2f5` (default) | normalised | +0 | npu-model b97b2f5, the commit atlascc 3e52f0fd's `reference_eval` pins and cross-checks its MXU1 integer chain against |
+
+`tests/test_ipt_variants.py`: `b97b2f5` == npu-model b97b2f5 == `reference_eval.device.matmul_codes`; `model47` ==
+npu-model 47b8599; they differ on tiles whose total cancels below 8 bits. BF16 underflow is unreachable from E4M3
+operands (the smallest nonzero total is far above 2^-126), so `numba` and `b97b2f5` agree on every reachable input.
+On the SmolVLA graphs all three give identical words (no tile cancels below 8 bits).
+
+## Prefix: atlascc refuses this bundle; diagnostic mode
+
+Under the plan, two input-domain guards fail on the base prefix. The executor raises at both, and so does
+`reference_eval`; the compiled program's softmax wrapper would return INPUT_DOMAIN:
+
+* n697 (vision layer 1 softmax, image 0) and n1696 (the same layer, image 1): 79 and 83 rows whose kept-score span
+  is up to 88.5 and 85.75, over rowspan80's 80. The bundle's policy selects rowspan80; atlascc's rowspan96 would
+  admit these, but `reference_eval` accepts only the absolute32 and rowspan80 domains.
+* every text-layer masked softmax (n2627, ...: 15 nodes): 510 rows with no kept key (34 padded language tokens x 15
+  heads; `keep_self_for_padded` off). The selected `masked_softmax` refuses empty rows; atlascc's guarded variant
+  (`empty_rows_zero`) is in the derived policy but not selected.
+
+`--diag-softmax-span 96 --diag-guarded-softmax` (verify, run_chunk, run_ref) relaxes exactly these guards, on both
+sides identically, and never the arithmetic: span bound 96 (rowspan96's bound) and, for empty rows, atlascc's guarded
+lowering (merlin `tiled_softmax.py:240-248`: `s = vmaximum(s, 1)` before `vrecip`, so empty rows give p = 0 and
+nonempty rows are unchanged). `reference_eval` has no guarded adapter: `run_ref.relax_softmax_span` makes it from
+`placed_device._softmax`'s own source by asserted text substitutions. Diagnostic mode is off by default, is printed
+and recorded, and every report splits nodes and words into `strict_verified` and `diagnostic_only`. The second group
+holds the nodes that needed a relaxed guard plus every node depending on them, and in a chunk every step, because
+the steps read the prefix's K / V.
+
+## Action chunk
+
+`chunk.py` is the host loop (loop_manifest.json): step i takes x_t (noise, then the previous Euler output), time
+`euler.times[i]`, lerobot's time embedding (precomputed; t = 1 reproduces the capture's bytes), the step capture's
+mask and RoPE tables (same observation as the prefix capture), and the prefix's 32 K / V outputs. Euler is
+`x + float32(-0.1) * v` in f32. `refeval/run_chunk_ref.py` runs the reference chain (one `run_ref` per step);
+`run_chunk.py verify` runs the executor chain and compares every phase. `run_chunk.py time` runs the chunk with all
+glue on the GPU, deferred domain checks and value freeing.
 
 ## Running
 
