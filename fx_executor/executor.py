@@ -379,6 +379,25 @@ class Executor:
             return x
         raise DomainError(f"no executor handler for {t}")
 
+    # ------------------------------------------------------------------ softmax domain observation
+    def record_spans(self, on=True):
+        """Collect, per softmax node, the max kept-score span, the empty-row count and the rows over 80 (device
+        scalars; a CUDA-graph capture keeps the list and replays recompute it). Observation only."""
+        self.dev.span_records = [] if on else None
+
+    @staticmethod
+    def span_summary(records):
+        """{max_span, max_span_node, empty_rows, rows_over_80, nodes_over_80, softmax_nodes} of span records."""
+        if not records:
+            return {"softmax_nodes": 0, "max_span": None, "max_span_node": None, "empty_rows": 0, "rows_over_80": 0,
+                    "nodes_over_80": []}
+        vals = torch.stack([torch.stack([r[1].double(), r[2].double(), r[3].double()]) for r in records]).cpu()
+        i = int(torch.argmax(vals[:, 0]))
+        return {"softmax_nodes": len(records), "max_span": float(vals[i, 0]), "max_span_node": records[i][0],
+                "empty_rows": int(vals[:, 1].sum()), "rows_over_80": int(vals[:, 2].sum()),
+                "nodes_over_80": [r[0] for r, v in zip(records, vals) if v[2] > 0],
+                "nodes_with_empty_rows": [r[0] for r, v in zip(records, vals) if v[1] > 0]}
+
     # ------------------------------------------------------------------ run
     def last_uses(self):
         if getattr(self, "_last", None) is None:

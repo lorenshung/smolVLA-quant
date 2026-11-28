@@ -40,6 +40,8 @@ class Device:
         self.relaxed: dict[str, list[str]] = {}   # node -> strict guards it needed relaxed (diagnostic runs only)
         self.lanes = TritonLanes()
         self.stats: dict[str, int] = {}
+        self.span_records = None                  # list: per softmax node (node, max kept span, empty rows,
+                                                  # rows over 80) as device scalars; observation only
 
     # ------------------------------------------------------------------ helpers
     def count(self, key, n=1):
@@ -195,6 +197,9 @@ class Device:
         nums = widen(w).double()
         hi = torch.where(keep, nums, float("-inf")).amax(-1)
         lo = torch.where(keep, nums, float("inf")).amin(-1)
+        if self.span_records is not None:     # observation only (device scalars, CUDA-graph safe); no effect on values
+            span = (hi - lo).masked_fill(~nonempty, float("-inf"))
+            self.span_records.append((self.node, span.amax(), (~nonempty).sum(), (span > 80).sum()))
         if self.softmax_span != 80 and self.track_relaxed and not bool((~nonempty | (hi - lo <= 80)).all()):
             self.relaxed.setdefault(self.node, []).append(
                 f"span: {int((nonempty & (hi - lo > 80)).sum())} rows over 80 (max {float((hi - lo)[nonempty].max())})")
