@@ -106,3 +106,34 @@ def _systolic_c_factory(in_features: int, out_features: int):
 
 
 register_functional_model("systolic_c", _systolic_c_factory)
+
+
+# ---------------------------------------------------------------------------
+# GPU ports (bit-exact against the models above; see funct_models_ipt/ipt_torch, ipt_triton,
+# func_models_sa/systolic_torch, systolic_triton and their tests)
+# ---------------------------------------------------------------------------
+
+def _ipt_torch_factory(in_features: int, out_features: int):
+    from funct_models_ipt.ipt_torch import IPTLinearTorch
+    return IPTLinearTorch()
+
+
+def _ipt_triton_factory(in_features: int, out_features: int):
+    from funct_models_ipt.ipt_triton import IPTLinearTriton
+    return IPTLinearTriton()
+
+
+def _systolic_torch_factory(in_features: int, out_features: int):
+    from func_models_sa.systolic_torch import SALinearTorch
+    return SALinearTorch()
+
+
+def _systolic_triton_factory(in_features: int, out_features: int):
+    from func_models_sa.systolic_triton import SALinearTriton
+    return SALinearTriton()
+
+
+register_functional_model("ipt_torch", _ipt_torch_factory)
+register_functional_model("ipt_triton", _ipt_triton_factory)
+register_functional_model("systolic_torch", _systolic_torch_factory)
+register_functional_model("systolic_triton", _systolic_triton_factory)
