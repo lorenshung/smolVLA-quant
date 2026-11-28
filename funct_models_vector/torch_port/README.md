@@ -85,7 +85,7 @@ against the RTL. Its unary tables are exhaustive RTL outputs. The script loads
 
 ### Against atlascc's reference_eval
 
-    PYTHONPATH=. python -m pytest -q funct_models_vector/torch_port/test_vs_reference_eval.py   # 71 tests, about 15 s
+    PYTHONPATH=. python -m pytest -q funct_models_vector/torch_port/test_vs_reference_eval.py   # 73 tests, about 15 s (2 skip without VECSEQ_REAL_INPUTS)
     PYTHONPATH=. python experiments/gpu_port/vector/vs_reference_eval.py out.json --real real_inputs.safetensors
     PYTHONDONTWRITEBYTECODE=1 python experiments/gpu_port/vector/capture_vector_inputs.py BUNDLE real_inputs.safetensors
 
@@ -102,10 +102,21 @@ atlascc with `ATLASCC_ROOT` (default `/scratch/lorenhung/atlascc-3e52f0f`) and t
 checkout with `ATLAS_NPU_MODEL_ROOT` (default: the r13b install's `src/npu_model`). The test
 skips if either is missing.
 
-reference_eval refuses a whole call when any one word is outside the route's admitted domain;
-atlascc refuses the same inputs at run time. The harness therefore splits calls until each
-refused row or word is on its own. Refused words are counted separately and not compared, and
-every check asserts that it compared at least one word.
+reference_eval refuses a whole call when any one word is outside the route's admitted domain.
+The compiler's routes declare the same admitted domains. For softmax, the probe notes confirm
+that the C wrapper refuses out-of-domain inputs at run time (`INPUT_DOMAIN`). For the other
+routes, what happens at run time is still an open question for the atlascc author.
+
+The harness handles refusals in two ways:
+- **Row ops:** calls are bisected until each refused row is on its own.
+- **Pointwise ops:** admission is predicted from placed_device's own domain constants.
+  - The predicted-admitted words go to reference_eval in one call; if that call refuses, it
+    falls back to bisection.
+  - Predicted refusals are confirmed one at a time: every refused code next to an admitted code,
+    plus 256 random words. A refused word that reference_eval would have admitted is an error.
+
+Refused words are counted separately and never compared. Every check asserts that it compared at
+least one word.
 
 Inputs are in the graph's own dtypes, so the F32→BF16 RNE narrowing at each route boundary is
 checked too:
@@ -128,7 +139,12 @@ checked too:
   - the unmasked softmax route.
 - **guards off**: placed_device's `_bounded` and `_normal_result` are disabled. This sends NaN,
   ±inf, subnormals and the vexp wrap region through reference_eval's own instruction sequence.
-  atlascc refuses these inputs, so this tier only compares npu_model with the lane boxes.
+  The routes do not admit these inputs, so this tier only compares npu_model with the lane
+  boxes.
+
+  **Softmax is not in this tier.** Its domain checks are inline in `_softmax`, so rows with
+  ±inf, NaN, subnormal or over-span scores are refused and never compared on any tier. The same
+  holds for all-masked rows.
 
 Results (RTX PRO 6000, `vs_reference_eval.py --real ... --lanebox-rows 16`). Word counts are per
 backend. torch-cuda and Triton compare every word; the lane boxes compare a strided subsample of
@@ -177,8 +193,9 @@ What the comparison shows:
   in npu_model and −inf in the lane box and the RTL (see above). With the guards off it is the
   only difference, including for NaN payloads, subnormals and the vexp wrap. No admitted input
   reaches it.
-- **All-masked softmax rows.** atlascc and reference_eval refuse a row with no retained key. The
-  bare sequence would return NaN (0x7FC0) there, so callers must not run it on such rows.
+- **All-masked softmax rows.** reference_eval and the compiler's input packing refuse a row with
+  no retained key (`tiled_softmax.materialize_row_softmax_inputs`). The bare sequence returns
+  NaN (0x7FC0) on such a row, so callers must not run it there.
 
 ## Benchmark
 

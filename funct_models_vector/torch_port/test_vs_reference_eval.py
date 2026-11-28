@@ -91,6 +91,21 @@ def test_pointwise_every_bf16_code(kind, dev, op):
     assert check(kind, dev, op, "every", EVERY_CODE) > 16000
 
 
+@pytest.mark.parametrize("op", ["rsqrt", "silu"])
+def test_domain_edges_admission(op):
+    """The pointwise admission prediction agrees with reference_eval at every domain edge."""
+    edges = [0x0000, 0x8000, 0x0001, 0x1FFF, 0x2000, 0x4200, 0x4201, 0x5F00, 0x5F01, 0x7F7F, 0x7F80, 0x7FC0]
+    codes = np.array(sorted({c | s for c in edges for s in (0, 0x8000)}), np.uint16)
+    predicted = A.pointwise_admitted(op, codes)
+    for c, p in zip(codes, predicted):
+        try:
+            getattr(REF, op)(np.array([c], np.uint16))
+            admitted = True
+        except ValueError:
+            admitted = False
+        assert admitted == p, hex(int(c))
+
+
 @pytest.mark.parametrize("kind,dev", IMPLS)
 @pytest.mark.parametrize("op", ["rsqrt", "silu"])
 def test_pointwise_f32_inputs_narrowing(kind, dev, op):

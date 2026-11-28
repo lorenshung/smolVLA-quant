@@ -1,14 +1,20 @@
 """atlascc's own reference evaluator (reference_eval.placed_device), per op, beside sequences.py.
 
 `AtlasccReference` imports reference_eval from an atlascc checkout and calls its per-op
-adapters (`placed_device.call`, `host.call`) with the rules the SmolVLA plan selects. Nothing
-numerical is reimplemented here: reference_eval runs npu_model's RtlNumerics at the pinned
-revision b97b2f5 (it authenticates the checkout and refuses any other).
+adapters (`placed_device.call`, `host.call`) with the rules the SmolVLA plan selects. No
+arithmetic is reimplemented here: every compared word comes from reference_eval, which runs
+npu_model's RtlNumerics at the pinned revision b97b2f5 (it authenticates the checkout and
+refuses any other).
 
-`compare(...)` runs one op on reference_eval and on a sequences.py lanes object over the same
-inputs and counts bit mismatches. reference_eval refuses a whole call when one element leaves
-the route's admitted domain, so calls are split (rows, or elements for pointwise ops) until
-each refused unit is isolated; refused words are counted apart, with the reason.
+reference_eval refuses a whole call when one word leaves the route's admitted domain.
+`reference_outputs` therefore isolates refusals:
+- row ops (softmax, sums, means): calls are bisected until each refused row is on its own;
+- pointwise ops (rsqrt, silu): admission is predicted from placed_device's own domain constants
+  (`pointwise_admitted`), the predicted-admitted words go to reference_eval in bulk (a refusal
+  there falls back to bisection, so a too-loose prediction only moves words to "refused"), and
+  predicted refusals are confirmed one by one: every refused code adjacent to an admitted code,
+  plus a random sample. A refused word that reference_eval admits raises.
+Refused words are counted apart, with the reason, and never compared.
 
 Environment:
   ATLASCC_ROOT          atlascc checkout (default /scratch/lorenhung/atlascc-3e52f0f)
@@ -290,6 +296,13 @@ def reference_outputs(ref: AtlasccReference, op: str, raw: np.ndarray, *, unboun
     if refused.size:
         rng = rng or np.random.default_rng(0)
         pick = refused if refused.size <= confirm else rng.choice(refused, confirm, replace=False)
+        # every refused code next to an admitted one (the domain edges), once per code
+        codes = narrow(flat).numpy() & 0xFFFF
+        admitted = np.zeros(65537, bool)
+        admitted[codes[pred]] = True
+        edge = refused[admitted[(codes[refused] + 1) & 0xFFFF] | admitted[(codes[refused] - 1) & 0xFFFF]]
+        edge = edge[np.unique(codes[edge], return_index=True)[1]]
+        pick = np.union1d(pick, edge)
         for i in pick:
             try:
                 fn(flat[i:i + 1])
@@ -297,7 +310,8 @@ def reference_outputs(ref: AtlasccReference, op: str, raw: np.ndarray, *, unboun
                 reasons[str(exc)[:160]] += 1
                 continue
             raise AssertionError(f"reference_eval admits word {hex(int(flat[i]))} the domain predicate refuses")
-        reasons[f"(predicted refused; {pick.size} of {refused.size} confirmed one by one)"] += 0
+        reasons[f"(predicted refused; {pick.size} of {refused.size} confirmed one by one, "
+                f"incl. {edge.size} domain-edge codes)"] += 0
     return out, ok, reasons
 
 
