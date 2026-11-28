@@ -46,7 +46,11 @@ anchor-aligned total to BF16:
 `tests/test_ipt_variants.py`: `b97b2f5` == npu-model b97b2f5 == `reference_eval.device.matmul_codes`; `model47` ==
 npu-model 47b8599; they differ on tiles whose total cancels below 8 bits. BF16 underflow is unreachable from E4M3
 operands (the smallest nonzero total is far above 2^-126), so `numba` and `b97b2f5` agree on every reachable input.
-On the SmolVLA graphs all three give identical words (no tile cancels below 8 bits).
+On the denoise steps (base, p1, the 10 chunk steps) all three give identical words. On the base prefix (diagnostic
+run), `numba` equals `b97b2f5` on every node, but `model47` differs: 1 word of 12,582,912 at n690 (vision layer 1
+`qk_matmul`; 0xB7200000 vs 0xB7000000, a tile total that cancels below 8 bits), cascading to 218 words in 111
+nodes. Which variant the silicon implements therefore changes real outputs. That is an open question for the
+atlascc author (its policy says "model47"; its `reference_eval` pins b97b2f5).
 
 ## Prefix: atlascc refuses this bundle; diagnostic mode
 
@@ -206,3 +210,21 @@ not from a chip prefix.
 
 Per chunk on the RTX PRO 6000 (shared): eager 3.6 s, CUDA graphs 1.38 s (prefix about 0.7 s of IPT kernel time);
 peak GPU memory 1.06 GB.
+
+Notes on scope:
+
+* **Guards the executor adds.** Besides `reference_eval`'s guards, the executor refuses exponents outside [-50, 47]
+  at exponent restoration (atlascc's direct-route range, `exponent_restoration.py:17-19`; `reference_eval` does not
+  check it; never triggered here). The GELU input domain is my reading of `gelu.py:43-52`, mirrored in the
+  reference adapter.
+* **The guarded floor.** In diagnostic mode the floor `vmaximum(s, 1)` is also applied to the unmasked vision
+  softmaxes. It is a no-op on nonempty rows (they hold an exp(0) = 1 lane, and chopped adds of nonnegative partials
+  never drop below it). Measured: the diagnostic dump equals the strict reference on all 150 nodes before n697,
+  including vision layer 0's softmax (263,474,324 words).
+* **Per-node checks.** `check_all` feeds every node contiguous `.npy` inputs, so it cannot see `reference_eval`
+  refusals that depend on layout (`view` or `clone` of a non-contiguous source). Only a sequential `run_ref` shows
+  those; the base prefix's diagnostic sequential run is `09-ref-prefix-base-DIAG-span96-guarded`.
+* **Anchor to torch.** The strict denoise output against the capture's torch golden: relative RMS 3.5%, cosine
+  0.9994 (`04-verify-denoise-base/anchor_vs_torch_golden.json`). This is at quantization-noise level, so the shared
+  pieces (`functionalize.py`, the mirrored compositions) show no gross error.
+* **CUDA graphs.** A replay with one fully masked query row reports the refusal (n456); a clean replay equals eager.
