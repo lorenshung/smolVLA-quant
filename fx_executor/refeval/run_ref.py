@@ -365,6 +365,8 @@ def run(capture: Path, plan_dir: Path, out: Path, inputs_npz: Path | None, stop_
     except EvaluationError as error:
         record.update(status="REFUSED", node_id=error.node_id, target=error.target, reason=error.reason,
                       completed=len(error.completed_node_ids))
+    except BaseException as error:      # keep the partial dump for any other failure (hours of work)
+        record.update(status="CRASHED", reason=f"{type(error).__name__}: {error}", completed=len(index))
     record["seconds"] = time.time() - t0
     record["splits_used"] = used_splits
     record["decision_splits"] = decisions.record["splits"]
