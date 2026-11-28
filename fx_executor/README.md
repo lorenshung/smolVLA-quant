@@ -185,3 +185,24 @@ Executor and comparison (GPU, the vla venv):
   `reference_eval`'s own primitives in the plan's order: `mean.dim` (33: device `_sum`, host f32 divide) and layer 0's
   input-norm weight mul (1: exact widen, host f32 mul). Stock `reference_eval` refuses at the first `mean.dim`. Its
   own device mean (`placed_device._reduce`) would divide with `vmul(vrecip)`, which is not what the plan selects.
+
+## Results (zero tolerance, words = every BF16 / F32 / integer word of every result)
+
+"computed" excludes the weights and phase inputs that placeholders load. Outputs are in /scratch/lorenhung/demo-out/executor/.
+
+| rung | bundle | mode | nodes (computed) | words (computed) | mismatches |
+|---|---|---|---:|---:|---:|
+| (a) every node teacher-forced | base denoise_step | strict | 2202 (1893) | 210,363,445 (108,565,214) | 0 |
+| (b) layer 0 free-running | base denoise_step | strict | 481 (172) | 111,191,503 (9,393,272) | 0 |
+| (c) full step free-running | base denoise_step | strict | 2202 (1893) | 210,363,445 (108,565,214) | 0 |
+| (c) | p1 denoise_step | strict | 2202 (1893) | 210,363,445 (108,565,214) | 0 |
+| (d) prefix free-running | base prefix | strict | 680 (151) | 511,713,175 (263,474,324) | 0, then both refuse at n697 |
+| (d) prefix, per node | base prefix | DIAGNOSTIC | 3624 | 4,267,902,183 | 0 |
+| (e) 10 chained steps, sequential reference | base | DIAGNOSTIC (prefix K / V) | 22,020 (18,930) | 2,103,634,450 (1,085,652,140) | 0 |
+| (e) prefix + 10 steps, per node | p1 | DIAGNOSTIC | 22,544 | 5,353,538,323 | 0 |
+
+The strict denoise rungs use the step capture's own inputs: atlas-torchao's fixture, whose K / V came from torch,
+not from a chip prefix.
+
+Per chunk on the RTX PRO 6000 (shared): eager 3.6 s, CUDA graphs 1.38 s (prefix about 0.7 s of IPT kernel time);
+peak GPU memory 1.06 GB.
