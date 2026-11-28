@@ -6,7 +6,9 @@ so a sequence is bit-exact on a port whenever its instructions are. Nothing here
 
 Sources: the atlascc decompositions (AQ/pointwise_math.py rsqrt_bf16_lut, AQ/sigmoid.py
 silu_bf16_lut, AQ/row_softmax.py + MS/semantic_compiler/tiled_softmax.py, AQ/reduction.py),
-as summarized in the atlascc probe notes. The emitted programs were not inspected.
+as summarized in the atlascc probe notes. The emitted programs were not inspected, but every
+sequence here gives the same bits as atlascc's own reference evaluator (reference_eval
+placed_device on npu_model's RtlNumerics) on everything it admits: test_vs_reference_eval.py.
 
 Layouts: rows along dim 0, the reduced dim last, split into 32-lane tiles.
 """
@@ -55,6 +57,23 @@ def tiled_row_sum(lanes, x):
     for t in tiles:
         acc = lanes.execute("add", acc, lanes.execute("rsum", t))
     return acc
+
+
+def row_mean_f32(lanes, x):
+    """mean(dim=-1) as atlascc plans it for an F32 source: the device tiled_row_sum (BF16),
+    widened exactly to F32, then an IEEE F32 division by K on the host (RNE). The division is
+    host C (float_arithmetic region), not a lane instruction. (R, K) BF16 bits -> (R,) float32."""
+    s = (tiled_row_sum(lanes, x).to(torch.int32) & 0xFFFF) << 16
+    return s.view(torch.float32) / torch.tensor(float(x.shape[-1]), dtype=torch.float32, device=x.device)
+
+
+def prepare_masked_scores(scores, excluded):
+    """Masked-softmax boundary: keep = 0x3F80 where a score is retained, 0x0000 where the
+    additive mask excluded it (score == the BF16-minimum sentinel); excluded lanes are set to
+    SOFTMAX_PAD. Returns (scores, keep) for masked_softmax."""
+    excluded = excluded.to(scores.device)
+    keep = torch.where(excluded, BF16_ZERO, BF16_ONE).to(scores.dtype)
+    return torch.where(excluded, torch.full_like(scores, SOFTMAX_PAD), scores), keep
 
 
 def masked_softmax(lanes, scores, keep):

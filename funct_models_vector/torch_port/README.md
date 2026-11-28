@@ -10,7 +10,8 @@ and runs thousands of times faster.
 | `TritonLanes` (`vec_triton.py`) | the same instructions as Triton kernels | CUDA |
 | `TorchVectorRTLFunctions`, `TritonVectorRTLFunctions` | drop-ins for `VectorRTLFunctions` (float tensors in and out), usable as `functional_model` in `patch_vector_ops`; `make_vector_functional_model(name)` builds one by name | any / CUDA |
 | `ReferenceLanes` (`reference.py`) | the Python lane boxes behind the same `execute` API, for tests | CPU |
-| `sequences.py` | the instruction sequences atlascc emits for SmolVLA (rsqrt, SiLU, masked softmax per row block, tiled row sum, exponent restoration, activation FP8 pack), written over any of the lanes objects | any |
+| `sequences.py` | the instruction sequences atlascc emits for SmolVLA (rsqrt, SiLU, masked softmax per row block, tiled row sum and the planned mean, exponent restoration, activation FP8 pack), written over any of the lanes objects | any |
+| `atlascc_reference.py` | atlascc's `reference_eval` per op, beside `sequences.py`, for the bit comparison below | CPU |
 
 Instructions covered: `add`, `sub`, `mul`, `pairmax`, `pairmin`; the unary ops `rcp`, `sqrt`,
 `exp`, `exp2`, `log`, `sin`, `cos`, `tanh`, `square`, `cube`, `relu`, `mov`; row reduces
@@ -82,6 +83,120 @@ against the RTL. Its unary tables are exhaustive RTL outputs. The script loads
 - **Sequences:** the atlascc sequences in `sequences.py` give identical bits on
   `ReferenceLanes`, `TorchLanes`, `TritonLanes` and npu_model.
 
+### Against atlascc's reference_eval
+
+    PYTHONPATH=. python -m pytest -q funct_models_vector/torch_port/test_vs_reference_eval.py   # 73 tests, about 15 s (2 skip without VECSEQ_REAL_INPUTS)
+    PYTHONPATH=. python experiments/gpu_port/vector/vs_reference_eval.py out.json --real real_inputs.safetensors
+    PYTHONDONTWRITEBYTECODE=1 python experiments/gpu_port/vector/capture_vector_inputs.py BUNDLE real_inputs.safetensors
+
+`atlascc_reference.py` imports atlascc's own reference evaluator. It calls the per-op adapters
+in `reference_eval/placed_device.py` and `host.py`, which run npu_model's `RtlNumerics` at the
+pinned b97b2f5, with the routes the SmolVLA plan selects:
+- `rsqrt` and `silu`: `source_pointwise_math`;
+- softmax: `source_masked_softmax` with the rowspan80 score domain and the BF16-minimum
+  exclusion sentinel;
+- mean: the `source_reduction` sum, then the host F32 divide.
+
+The harness then runs the same inputs through `sequences.py` and compares the bits. It finds
+atlascc with `ATLASCC_ROOT` (default `/scratch/lorenhung/atlascc-3e52f0f`) and the npu_model git
+checkout with `ATLAS_NPU_MODEL_ROOT` (default: the r13b install's `src/npu_model`). The test
+skips if either is missing.
+
+reference_eval refuses a whole call when any one word is outside the route's admitted domain.
+The compiler's routes declare the same admitted domains. For softmax, the probe notes confirm
+that the C wrapper refuses out-of-domain inputs at run time (`INPUT_DOMAIN`). For the other
+routes, what happens at run time is still an open question for the atlascc author.
+
+The harness handles refusals in two ways:
+- **Row ops:** calls are bisected until each refused row is on its own.
+- **Pointwise ops:** admission is predicted from placed_device's own domain constants.
+  - The predicted-admitted words go to reference_eval in one call; if that call refuses, it
+    falls back to bisection.
+  - Predicted refusals are confirmed one at a time: every refused code next to an admitted code,
+    plus 256 random words. A refused word that reference_eval would have admitted is an error.
+
+Refused words are counted separately and never compared. Every check asserts that it compared at
+least one word.
+
+Inputs are in the graph's own dtypes, so the F32→BF16 RNE narrowing at each route boundary is
+checked too:
+- **real**: the inputs of every softmax, silu, mean and rsqrt node in the SmolVLA denoise-step FX
+  graph (`fx-bundles-v2/smolvla_libero_denoise_step_hostall`). `capture_vector_inputs.py`
+  captured them by running `model.pt2` on the bundle's 4 fixture cases, and all 4 outputs are
+  byte-identical to the fixtures. Shapes:
+  - softmax: F32 `[1,15,50,227]` ×8 and `[1,15,50,177]` ×8;
+  - silu: BF16 `[1,50,2048]` ×16 and F32 `[1,50,720]` ×1;
+  - mean: F32 `[1,50,720]` ×33;
+  - rsqrt: F32 `[1,50,1]` ×33.
+  reference_eval admits every one of these words.
+- **adversarial**:
+  - every BF16 code for rsqrt and silu, plus random F32 words that include exact RNE ties;
+  - sums and means with row lengths 1–65536 (31, 32, 33, 720, 4097, …), including −0 rows,
+    exact cancellation, and values near 2^±62;
+  - masked softmax with K = 1–1024 under rowspan80: rows with a single kept key, half the keys
+    masked, kept scores equal to the −32 pad, span exactly 80, all −0, and all keys masked;
+  - K up to 65536 under the absolute32 domain;
+  - the unmasked softmax route.
+- **guards off**: placed_device's `_bounded` and `_normal_result` are disabled. This sends NaN,
+  ±inf, subnormals and the vexp wrap region through reference_eval's own instruction sequence.
+  The routes do not admit these inputs, so this tier only compares npu_model with the lane
+  boxes.
+
+  **Softmax is not in this tier.** Its domain checks are inline in `_softmax`, so rows with
+  ±inf, NaN, subnormal or over-span scores are refused and never compared on any tier. The same
+  holds for all-masked rows.
+
+Results (RTX PRO 6000, `vs_reference_eval.py --real ... --lanebox-rows 16`). Word counts are per
+backend. torch-cuda and Triton compare every word; the lane boxes compare a strided subsample of
+the same sets. Mismatches are 0 on all three.
+
+| tier | op | tensors | words compared | refused | mismatches |
+|---|---|---|---|---|---|
+| real | masked softmax | 64 | 9,696,000 | 0 | 0 |
+| real | silu | 68 | 6,697,600 | 0 | 0 |
+| real | mean (sum + host divide) | 132 | 6,600 | 0 | 0 |
+| real | row sum (device part of mean) | 132 | 6,600 | 0 | 0 |
+| real | rsqrt | 132 | 6,600 | 0 | 0 |
+| adversarial | masked softmax | 52 | 939,888 | 2,208 (rows with no kept key) | 0 |
+| adversarial | plain softmax | 4 | 14,016 | 0 | 0 |
+| adversarial | silu | 2 | 57,094 | 90,362 (outside ±[2^-63, 32]) | 0 |
+| adversarial | rsqrt | 2 | 52,872 | 94,584 (not in [2^-63, 2^63]) | 0 |
+| adversarial | row sum / mean | 32 / 16 | 1,808 / 904 | 0 | 0 |
+| guards off | rsqrt, silu | 1 each | 65,536 each | — | 0 |
+| guards off | row sum with specials | 4 | 1,024 | — | 10, all in the known rsum ±inf class |
+
+The lane boxes give the same results on their subsample (for example 515,952 softmax words).
+
+What the comparison shows:
+- **All four sequences match reference_eval** on every word it admits, on the real SmolVLA
+  activations and on the adversarial sets, for all three backends. No fix was needed.
+- **The SiLU negation differs from atlascc, with no effect on the output.** reference_eval
+  negates with an exact sign flip (`bits ^ 0x8000`, `placed_device.py:432`). The compiler emits
+  `sub_bf16_zero(0, x)` (`sigmoid.py` `SigmoidTiling.body_request`), which is what `silu` here
+  does. The two differ only at x = +0, where they give −0 and +0. vexp maps both to 1.0, so the
+  outputs agree on every code.
+- **reference_eval's placed-device mean is not the planned mean.** `placed_device._reduce`
+  computes `aten.mean.dim` as `mul(sum, rcp(N))` on the VPU (`placed_device.py:213-216`). The
+  atlascc plan for SmolVLA puts the sum on the device (`source_reduction`, region_51) and an IEEE
+  F32 `f32_div` by 720 on the host (`source_float_arithmetic`, region_52). That follows the m2m
+  decomposition, sum + `DivfOp` (`decompositions.py:2226-2235`).
+  - **Size of the difference.** On the 6,600 real means, the two disagree in 6,441 words.
+    After `+1e-5` and the narrowing at the rsqrt input, 324 rsqrt inputs and 148 rsqrt outputs
+    still differ.
+  - **Which side `sequences.py` takes.** `row_mean_f32` follows the plan.
+  - **Whether reference_eval ever reaches its own mean path on this graph.** Not checked by
+    running it. From reading the code, its graph-level evaluation of this mean node refuses
+    instead: both source ops come from one node, so `decisions.py:46` drops the binding, and
+    the mixed host and accelerator placement makes `stages.build` fail
+    (`decisions.py:180`, `stages.py:53`).
+- **One known npu_model difference.** A 32-lane rsum tile holding both +inf and −inf gives NaN
+  in npu_model and −inf in the lane box and the RTL (see above). With the guards off it is the
+  only difference, including for NaN payloads, subnormals and the vexp wrap. No admitted input
+  reaches it.
+- **All-masked softmax rows.** reference_eval and the compiler's input packing refuse a row with
+  no retained key (`tiled_softmax.materialize_row_softmax_inputs`). The bare sequence returns
+  NaN (0x7FC0) on such a row, so callers must not run it there.
+
 ## Benchmark
 
     PYTHONPATH=. python experiments/gpu_port/vector/bench_vector.py out.json [--chunk] [--ref-chunk]
@@ -115,4 +230,5 @@ routed softmax.
 These are per-instruction models, with no fused kernels. `smolvla_inout.vpu_decomp`'s
 softmax and norms are not the compiler's sequences, so the sequences atlascc emits are in
 `sequences.py`, one instruction per step. They were read from the compiler's decomposition
-code; the emitted programs were not inspected.
+code; the emitted programs were not inspected. They match atlascc's own reference evaluator
+bit for bit on everything it admits (see "Against atlascc's reference_eval").
