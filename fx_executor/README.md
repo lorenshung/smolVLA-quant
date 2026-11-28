@@ -131,65 +131,6 @@ evaluates the node. Specifically:
 
 Every other node goes through stock `reference_eval` handlers.
 
-## Prefix: atlascc refuses this bundle; diagnostic mode
-
-Under the plan, two input-domain guards fail on the base prefix. The executor raises at both, and so does
-`reference_eval`; the compiled program's softmax wrapper would return INPUT_DOMAIN:
-
-* n697 (vision layer 1 softmax, image 0) and n1696 (the same layer, image 1): 79 and 83 rows whose kept-score span
-  is up to 88.5 and 85.75, over rowspan80's 80. The bundle's policy selects rowspan80; atlascc's rowspan96 would
-  admit these, but `reference_eval` accepts only the absolute32 and rowspan80 domains.
-* every text-layer masked softmax (n2627, ...: 15 nodes): 510 rows with no kept key (34 padded language tokens x 15
-  heads; `keep_self_for_padded` off). The selected `masked_softmax` refuses empty rows; atlascc's guarded variant
-  (`empty_rows_zero`) is in the derived policy but not selected.
-
-`--diag-softmax-span 96 --diag-guarded-softmax` (verify, run_chunk, run_ref) relaxes exactly these guards, on both
-sides identically, and never the arithmetic: span bound 96 (rowspan96's bound) and, for empty rows, atlascc's guarded
-lowering (merlin `tiled_softmax.py:240-248`: `s = vmaximum(s, 1)` before `vrecip`, so empty rows give p = 0 and
-nonempty rows are unchanged). `reference_eval` has no guarded adapter: `run_ref.relax_softmax_span` makes it from
-`placed_device._softmax`'s own source by asserted text substitutions. Diagnostic mode is off by default, is printed
-and recorded, and every report splits nodes and words into `strict_verified` and `diagnostic_only`. The second group
-holds the nodes that needed a relaxed guard plus every node depending on them, and in a chunk every step, because
-the steps read the prefix's K / V.
-
-## Action chunk
-
-`chunk.py` is the host loop (loop_manifest.json): step i takes x_t (noise, then the previous Euler output), time
-`euler.times[i]`, lerobot's time embedding (precomputed; t = 1 reproduces the capture's bytes), the step capture's
-mask and RoPE tables (same observation as the prefix capture), and the prefix's 32 K / V outputs. Euler is
-`x + float32(-0.1) * v` in f32. `refeval/run_chunk_ref.py` runs the reference chain (one `run_ref` per step);
-`run_chunk.py verify` runs the executor chain and compares every phase. `run_chunk.py time` runs the chunk with all
-glue on the GPU, deferred domain checks and value freeing.
-
-## Running
-
-Reference side (atlasc install, CPU; once per bundle / input set):
-
-    I=/bwrcq/scratch/reednicolas/atlasc-20261119-r13b
-    env -i HOME=$HOME PATH=/usr/bin:/bin bash -c "source $I/activate; \
-      python3 -B fx_executor/refeval/prepare.py BUNDLE OUT/capture-dir && \
-      python3 -B fx_executor/refeval/plan_dump.py OUT/capture-dir/capture OUT/capture-dir/precision-policy.json OUT/plan && \
-      python3 -B fx_executor/refeval/run_ref.py OUT/capture-dir/capture OUT/plan OUT/ref [--inputs inputs.npz]"
-
-Executor and comparison (GPU, the vla venv):
-
-    CUDA_VISIBLE_DEVICES=0 python -m fx_executor.verify isolated CAPTURE OUT/ref out.json
-    CUDA_VISIBLE_DEVICES=0 python -m fx_executor.verify run CAPTURE OUT/ref out.json [--stop-after NODE_ID]
-
-## Where the reference is not stock reference_eval
-
-`reference_eval` refuses parts of these graphs. `run_ref.py` supplies exactly these pieces, and records each use:
-
-* no native compile ran, so decisions come from the planner's `selected-plan.json` through `reference_eval`'s own
-  `_join_rows` / `SelectedDecisions.node_rules`, without manifest digests; the masked-softmax declaration
-  (policy, rowspan80 domain, exclusion bits 0xff7f0000) comes from the planner's adapter;
-* `functionalize.py` (24 RoPE buffers, 32 `add_` in the denoise step);
-* layout-only nodes outside `evaluator._HOST_OPS` (`expand_as`, `split`: 25) are admitted with no arithmetic;
-* ops the plan splits across host and device without a `stages.CONTRACTS` entry are composed from
-  `reference_eval`'s own primitives in the plan's order: `mean.dim` (33: device `_sum`, host f32 divide) and layer 0's
-  input-norm weight mul (1: exact widen, host f32 mul). Stock `reference_eval` refuses at the first `mean.dim`. Its
-  own device mean (`placed_device._reduce`) would divide with `vmul(vrecip)`, which is not what the plan selects.
-
 ## Results (zero tolerance, words = every BF16 / F32 / integer word of every result)
 
 "computed" excludes the weights and phase inputs that placeholders load. Outputs are in /scratch/lorenhung/demo-out/executor/.
