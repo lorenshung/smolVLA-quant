@@ -46,8 +46,9 @@ def main():
         ap.add_argument(name, type=Path)
     ap.add_argument("--diag-softmax-span", type=int, default=80)
     ap.add_argument("--diag-guarded-softmax", action="store_true")
+    ap.add_argument("--diag-softmax-rowmax", type=float, default=48.0, help="DIAGNOSTIC: softmax row-maximum bound (48)")
     a = ap.parse_args()
-    kw = dict(softmax_span=a.diag_softmax_span, guarded_softmax=a.diag_guarded_softmax)
+    kw = dict(softmax_span=a.diag_softmax_span, guarded_softmax=a.diag_guarded_softmax, softmax_rowmax=a.diag_softmax_rowmax)
     pre, stp = Executor(a.prefix_capture, a.prefix_routes, **kw), Executor(a.step_capture, a.step_routes, **kw)
     a.out.mkdir(parents=True, exist_ok=False)
     kv = [to_numpy_raw(t) for t in dump_phase(pre, inputs_from_arrays(pre, capture_arrays(pre.capture)),

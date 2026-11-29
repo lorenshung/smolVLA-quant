@@ -98,13 +98,13 @@ def _args(args, kwargs, names, defaults=None):
 
 class Executor:
     def __init__(self, capture: Path, routes: Path | dict, device="cuda", variant="b97b2f5", strict_exponents=True,
-                 softmax_span=80, guarded_softmax=False):
+                 softmax_span=80, guarded_softmax=False, softmax_rowmax=48.0):
         self.capture = Path(capture)
         self.device = torch.device(device)
         self.nodes, self.frecord = load_graph(self.capture)
         self.routes = json.loads(Path(routes).read_text()) if not isinstance(routes, dict) else routes
         self.dev = Device(variant=variant, strict_exponents=strict_exponents, softmax_span=softmax_span,
-                          guarded_softmax=guarded_softmax)
+                          guarded_softmax=guarded_softmax, softmax_rowmax=softmax_rowmax)
         self.constants = None
 
     # ------------------------------------------------------------------ inputs
@@ -127,6 +127,8 @@ class Executor:
             d["softmax_span"] = self.dev.softmax_span
         if self.dev.guarded_softmax:
             d["guarded_softmax"] = True
+        if self.dev.softmax_rowmax != 48:
+            d["softmax_rowmax"] = self.dev.softmax_rowmax
         if not self.dev.strict_exponents:
             d["exponent_range_unchecked"] = True
         return d
@@ -389,11 +391,15 @@ class Executor:
     def span_summary(records):
         """{max_span, max_span_node, empty_rows, rows_over_80, nodes_over_80, softmax_nodes} of span records."""
         if not records:
-            return {"softmax_nodes": 0, "max_span": None, "max_span_node": None, "empty_rows": 0, "rows_over_80": 0,
-                    "nodes_over_80": []}
-        vals = torch.stack([torch.stack([r[1].double(), r[2].double(), r[3].double()]) for r in records]).cpu()
+            return {"softmax_nodes": 0, "max_span": None, "max_span_node": None, "max_rowmax": None,
+                    "max_rowmax_node": None, "min_rowmax": None, "rows_rowmax_over_48": 0, "empty_rows": 0,
+                    "rows_over_80": 0, "nodes_over_80": []}
+        vals = torch.stack([torch.stack([r[k].double() for k in range(1, 7)]) for r in records]).cpu()
         i = int(torch.argmax(vals[:, 0]))
+        j = int(torch.argmax(vals[:, 3]))
         return {"softmax_nodes": len(records), "max_span": float(vals[i, 0]), "max_span_node": records[i][0],
+                "max_rowmax": float(vals[j, 3]), "max_rowmax_node": records[j][0], "min_rowmax": float(vals[:, 4].min()),
+                "rows_rowmax_over_48": int(vals[:, 5].sum()),
                 "empty_rows": int(vals[:, 1].sum()), "rows_over_80": int(vals[:, 2].sum()),
                 "nodes_over_80": [r[0] for r, v in zip(records, vals) if v[2] > 0],
                 "nodes_with_empty_rows": [r[0] for r, v in zip(records, vals) if v[1] > 0]}

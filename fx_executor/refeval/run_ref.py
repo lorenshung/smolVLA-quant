@@ -242,12 +242,13 @@ def _to_device_adapter(args, kwargs, rules):
 ADAPTERS = {"aten.index.Tensor": _index_adapter, "aten.to.device": _to_device_adapter}
 
 
-def relax_softmax_span(limit: int, guarded: bool = False):
+def relax_softmax_span(limit: int, guarded: bool = False, rowmax: float = 48.0):
     """DIAGNOSTIC: placed_device._softmax with its rowspan80 span bound (exact span <= 80, shifted scores in
     [-80, 0]) raised to `limit`, by asserted text substitutions in its own source; nothing else changes.
     atlascc's rowspan96 domain uses the same bound of 96 but is not admitted by reference_eval.
     guarded: atlascc's guarded masked softmax (tiled_softmax.py:240-248, empty_rows_zero): rows with no kept key
-    are admitted (domain checks apply to nonempty rows) and the denominator is floored with vmaximum(s, 1)."""
+    are admitted (domain checks apply to nonempty rows) and the denominator is floored with vmaximum(s, 1).
+    rowmax: the row-maximum bound of rowspan80's domain (row max in [-32, 48]) raised to `rowmax` (upper end only)."""
     import inspect
     import textwrap
     src = textwrap.dedent(inspect.getsource(placed_device._softmax))
@@ -260,6 +261,8 @@ def relax_softmax_span(limit: int, guarded: bool = False):
                  ("    reciprocal = rtl.unary(\"rcp\", denominator)",
                   "    denominator = rtl.maximum(denominator, _torch_bf16(np.full(_bits(denominator).shape, 0x3f80, np.uint16)))\n"
                   "    reciprocal = rtl.unary(\"rcp\", denominator)")]
+    if float(rowmax) != 48:
+        subs += [("(maximum > 48)", f"(maximum > {float(rowmax)!r})")]
     for old, new in subs:
         if src.count(old) != 1:
             raise RuntimeError("placed_device._softmax source differs from the audited text: " + old)
@@ -391,9 +394,12 @@ if __name__ == "__main__":
     ap.add_argument("--routes-only", action="store_true", help="write routes.json and stop")
     ap.add_argument("--diag-softmax-span", type=int, help="DIAGNOSTIC: raise the rowspan80 span bound to this")
     ap.add_argument("--diag-guarded-softmax", action="store_true", help="DIAGNOSTIC: guarded empty rows (p = 0)")
+    ap.add_argument("--diag-softmax-rowmax", type=float, default=48.0, help="DIAGNOSTIC: softmax row-maximum bound (48)")
     a = ap.parse_args()
-    if a.diag_softmax_span or a.diag_guarded_softmax:
+    if a.diag_softmax_span or a.diag_guarded_softmax or a.diag_softmax_rowmax != 48:
         DIAGNOSTIC.update(softmax_span=a.diag_softmax_span or 80, guarded_softmax=a.diag_guarded_softmax,
-                          substitutions=relax_softmax_span(a.diag_softmax_span or 80, a.diag_guarded_softmax))
+                          **({"softmax_rowmax": a.diag_softmax_rowmax} if a.diag_softmax_rowmax != 48 else {}),
+                          substitutions=relax_softmax_span(a.diag_softmax_span or 80, a.diag_guarded_softmax,
+                                                           a.diag_softmax_rowmax))
         print("DIAGNOSTIC softmax", DIAGNOSTIC)
     sys.exit(0 if run(a.capture, a.plan, a.out, a.inputs, a.stop_after, not a.no_splits, a.routes_only)["status"] == "EXPECTED" else 1)

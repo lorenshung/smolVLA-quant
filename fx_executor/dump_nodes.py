@@ -32,8 +32,9 @@ def main():
     ap.add_argument("nodes", nargs="+")
     ap.add_argument("--diag-softmax-span", type=int, default=80)
     ap.add_argument("--diag-guarded-softmax", action="store_true")
+    ap.add_argument("--diag-softmax-rowmax", type=float, default=48.0, help="DIAGNOSTIC: softmax row-maximum bound (48)")
     a = ap.parse_args()
-    ex = Executor(a.capture, a.routes, softmax_span=a.diag_softmax_span, guarded_softmax=a.diag_guarded_softmax)
+    ex = Executor(a.capture, a.routes, softmax_span=a.diag_softmax_span, guarded_softmax=a.diag_guarded_softmax, softmax_rowmax=a.diag_softmax_rowmax)
     want = {n if n.startswith("g:") else "g:quantized:root:" + n for n in a.nodes}
     arrays, records = {}, {}
     byid = {n["id"]: n for n in ex.nodes}

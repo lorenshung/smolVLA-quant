@@ -34,9 +34,10 @@ def main():
     ap.add_argument("dump", type=Path)
     ap.add_argument("--diag-softmax-span", type=int)
     ap.add_argument("--diag-guarded-softmax", action="store_true")
+    ap.add_argument("--diag-softmax-rowmax", type=float, default=48.0)
     a = ap.parse_args()
-    if a.diag_softmax_span or a.diag_guarded_softmax:
-        run_ref.relax_softmax_span(a.diag_softmax_span or 80, a.diag_guarded_softmax)
+    if a.diag_softmax_span or a.diag_guarded_softmax or a.diag_softmax_rowmax != 48:
+        run_ref.relax_softmax_span(a.diag_softmax_span or 80, a.diag_guarded_softmax, a.diag_softmax_rowmax)
     nodes = json.loads((a.capture / "frontend-trace.json").read_text())["graphs"]["quantized"]["nodes"]
     nodes, frec = functionalize(nodes)
     decisions = run_ref.PlanDecisions(a.plan, a.capture, frec["synthetic_of"])

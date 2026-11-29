@@ -25,7 +25,7 @@ EXP_RESTORE_RANGE = (-50, 47)             # AQ/exponent_restoration.py:17-19, th
 
 class Device:
     def __init__(self, variant: str = "b97b2f5", strict_exponents: bool = True, softmax_span: int = 80,
-                 guarded_softmax: bool = False):
+                 guarded_softmax: bool = False, softmax_rowmax: float = 48.0):
         from funct_models_ipt.ipt_triton.ipt_triton import VARIANTS
         if variant not in VARIANTS:
             raise ValueError(variant)
@@ -33,6 +33,7 @@ class Device:
         self.strict_exponents = strict_exponents
         self.softmax_span = softmax_span          # 80 = atlascc's rowspan80; anything else is DIAGNOSTIC
         self.guarded_softmax = guarded_softmax    # DIAGNOSTIC: atlascc's guarded variant (not the selected route)
+        self.softmax_rowmax = float(softmax_rowmax)  # 48 = rowspan80's row-maximum bound; anything else is DIAGNOSTIC
         self.node = None                          # current node id, set by the executor
         self.pending = []
         self._checked = set()
@@ -199,11 +200,16 @@ class Device:
         lo = torch.where(keep, nums, float("inf")).amin(-1)
         if self.span_records is not None:     # observation only (device scalars, CUDA-graph safe); no effect on values
             span = (hi - lo).masked_fill(~nonempty, float("-inf"))
-            self.span_records.append((self.node, span.amax(), (~nonempty).sum(), (span > 80).sum()))
+            self.span_records.append((self.node, span.amax(), (~nonempty).sum(), (span > 80).sum(),
+                                      hi.masked_fill(~nonempty, float("-inf")).amax(),
+                                      hi.masked_fill(~nonempty, float("inf")).amin(), (nonempty & (hi > 48)).sum()))
         if self.softmax_span != 80 and self.track_relaxed and not bool((~nonempty | (hi - lo <= 80)).all()):
             self.relaxed.setdefault(self.node, []).append(
                 f"span: {int((nonempty & (hi - lo > 80)).sum())} rows over 80 (max {float((hi - lo)[nonempty].max())})")
-        self.require(~nonempty | ((hi >= -32) & (hi <= 48) & (hi - lo <= self.softmax_span)), "rowspan80 softmax row maximum/span leaves declared domain")
+        if self.softmax_rowmax != 48 and self.track_relaxed and not bool((~nonempty | (hi <= 48)).all()):
+            self.relaxed.setdefault(self.node, []).append(
+                f"rowmax: {int((nonempty & (hi > 48)).sum())} rows over 48 (max {float(hi[nonempty].max())})")
+        self.require(~nonempty | ((hi >= -32) & (hi <= self.softmax_rowmax) & (hi - lo <= self.softmax_span)), "rowspan80 softmax row maximum/span leaves declared domain")
         pad = (-K) % 32
         T = (K + pad) // 32
         tile = torch.where(keep, w, SOFTMAX_PAD)

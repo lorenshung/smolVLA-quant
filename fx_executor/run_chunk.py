@@ -176,9 +176,10 @@ def main():
     ap.add_argument("--expect-x", type=Path, help="final x (npy) the time mode must reproduce")
     ap.add_argument("--diag-softmax-span", type=int, default=80, help="DIAGNOSTIC: softmax span bound (atlascc: 80)")
     ap.add_argument("--diag-guarded-softmax", action="store_true", help="DIAGNOSTIC: guarded empty softmax rows")
+    ap.add_argument("--diag-softmax-rowmax", type=float, default=48.0, help="DIAGNOSTIC: softmax row-maximum bound (48)")
     ap.add_argument("--cuda-graph", action="store_true", help="time mode: capture each phase as a CUDA graph")
     a = ap.parse_args()
-    kw = dict(variant=a.variant, softmax_span=a.diag_softmax_span, guarded_softmax=a.diag_guarded_softmax)
+    kw = dict(variant=a.variant, softmax_span=a.diag_softmax_span, guarded_softmax=a.diag_guarded_softmax, softmax_rowmax=a.diag_softmax_rowmax)
     pre = Executor(a.prefix_capture, a.prefix_routes, **kw)
     stp = Executor(a.step_capture, a.step_routes, **kw)
     res = {"mode": a.mode, "variant": a.variant, "gpu": torch.cuda.get_device_name(0),
