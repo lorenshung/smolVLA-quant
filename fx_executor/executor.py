@@ -99,14 +99,14 @@ def _args(args, kwargs, names, defaults=None):
 
 class Executor:
     def __init__(self, capture: Path, routes: Path | dict, device="cuda", variant="b97b2f5", strict_exponents=True,
-                 softmax_span=80, guarded_softmax=False, softmax_rowmax=48.0, program="3e52f0fd"):
+                 softmax_span=80, guarded_softmax=False, softmax_rowmax=48.0, program="3e52f0fd", backend=None):
         self.program = program                    # "cc1128": atlascc-20261128's selected program (host f32 ops)
         self.capture = Path(capture)
         self.device = torch.device(device)
         self.nodes, self.frecord = load_graph(self.capture)
         self.routes = json.loads(Path(routes).read_text()) if not isinstance(routes, dict) else routes
         self.dev = Device(variant=variant, strict_exponents=strict_exponents, softmax_span=softmax_span,
-                          guarded_softmax=guarded_softmax, softmax_rowmax=softmax_rowmax)
+                          guarded_softmax=guarded_softmax, softmax_rowmax=softmax_rowmax, backend=backend)
         self.constants = None
 
     # ------------------------------------------------------------------ inputs

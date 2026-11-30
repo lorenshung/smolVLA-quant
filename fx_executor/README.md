@@ -13,7 +13,7 @@ checked byte for byte against atlascc's own `reference_eval`.
 | `refeval/run_ref.py` | `reference_eval.evaluate` (unmodified) under the plan's per-node decisions; dumps every node's words and `routes.json` |
 | `functionalize.py` | rewrites `empty_like`/`slice`/`copy_` (RoPE) and `add_` (residuals) into functional nodes; shared by both sides |
 | `executor.py` | the walker: dispatches each node by its route (`routes.json`), mirroring `reference_eval`'s `_call` |
-| `device_ops.py` | MXU1 (IPT Triton kernel + two BF16 exponent vmuls), VPU sequences on `TritonLanes`, activation quantizer |
+| `device_ops.py` | MXU1 (IPT kernel + two BF16 exponent vmuls), VPU sequences on `CudaLanes` / `TritonLanes`, activation quantizer; kernel backend switch (see below) |
 | `host_ops.py` | RV64 host C arithmetic as eager torch: IEEE f32 RNE, BF16 adds exact, no CPU-scalar shortcuts |
 | `verify.py` | byte comparison against a `run_ref` dump: `isolated` (teacher-forced per node) or `run` (free-running) |
 | `tests/test_ipt_variants.py` | IPT variants vs npu-model 47b8599 / b97b2f5 and `reference_eval`'s MXU1 chain |
@@ -25,7 +25,7 @@ checked byte for byte against atlascc's own `reference_eval`.
 
 | route (atlascc plan) | executor |
 |---|---|
-| `already_quantized` (qlinear, qk, pv) | IPT Triton kernel, K32 ascending, BF16-seeded continuation, M/N/K zero padded; then `(readout * 2^lhs) * 2^rhs` as two `vmul`s; f32 outputs widened exactly. Exponents outside [-50, 47] refuse (atlascc takes a scalar fallback or refuses). |
+| `already_quantized` (qlinear, qk, pv) | IPT kernel (CUDA or Triton), K32 ascending, BF16-seeded continuation, M/N/K zero padded; then `(readout * 2^lhs) * 2^rhs` as two `vmul`s; f32 outputs widened exactly. Exponents outside [-50, 47] refuse (atlascc takes a scalar fallback or refuses). |
 | `activation_quantize_device`, `static_quantize`, `dynamic_quantize` | one implementation: BF16 words (F32 rounded RNE), static or group-amax exponent (`ref`/`nc`), refused outside +-127, FP8Pack with byte `exp + 127` (Chloe's encoder) |
 | `pointwise` (bf16 mul) | `vmul`, operand codes 0 or [0x2000, 0x5f00], finite normal result |
 | `pointwise_math` rsqrt / silu | `vrecip(vsqrt(x))`; `vmul(x, vrecip(vadd(1, vexp(-x))))`, inputs narrowed RNE, results widened |

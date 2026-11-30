@@ -48,6 +48,8 @@ def main():
     ap.add_argument("--diag-guarded-softmax", action="store_true")
     ap.add_argument("--diag-softmax-rowmax", type=float, default=48.0, help="DIAGNOSTIC: softmax row-maximum bound (48)")
     ap.add_argument("--out", type=Path)
+    ap.add_argument("--backend", choices=["cuda", "triton"], help="kernel backend (default: $FX_KERNEL_BACKEND or "
+                    "device_ops.DEFAULT_BACKEND)")
     a = ap.parse_args()
     if a.mode == "outputs":
         ref_dir, npz = map(Path, a.rest)
@@ -69,7 +71,8 @@ def main():
         res = {"mode": "runner", "ref": str(ref_dir), "inputs": str(a.inputs or "capture"), "runs": {}}
         for graph in ([False, True] if a.cuda_graph else [False]):
             ex = Executor(a.capture, routes, variant=a.variant, softmax_span=a.diag_softmax_span,
-                          guarded_softmax=a.diag_guarded_softmax, softmax_rowmax=a.diag_softmax_rowmax)
+                          guarded_softmax=a.diag_guarded_softmax, softmax_rowmax=a.diag_softmax_rowmax,
+                          backend=a.backend)
             if a.inputs:
                 z = np.load(a.inputs)
                 arrays = [z[f"input_{i:03d}"] for i in range(len(z.files))]

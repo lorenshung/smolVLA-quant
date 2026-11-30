@@ -9,7 +9,8 @@
            inputs other than the capture's shows that every kernel is in the graph (a kernel launched off the
            capture stream would leave A's values behind).
 
---backend triton|cuda selects the kernels (default: the executor's default). Exit 0 only when every word matches.
+--backend triton|cuda selects the kernels (default: $FX_KERNEL_BACKEND or device_ops.DEFAULT_BACKEND). Exit 0 only
+when every word matches. --block-triton makes any import of Triton fail (proof the CUDA path does not use it).
 """
 from __future__ import annotations
 
@@ -49,10 +50,8 @@ def npz_arrays(path: Path):
 
 
 def backend_info(ex):
-    from . import device_ops
-    if not hasattr(device_ops, "kernel_backend_info"):         # before the backend switch: Triton only
-        return {"backend": "triton"}
-    return device_ops.kernel_backend_info(ex.dev)
+    from .device_ops import kernel_backend_info
+    return kernel_backend_info(ex.dev)
 
 
 def expected(a):
@@ -105,6 +104,8 @@ def graph(a):
 
 
 def main():
+    if "--block-triton" in sys.argv:
+        sys.modules["triton"] = None                            # any `import triton` now raises ImportError
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mode", choices=["expected", "graph"])
     ap.add_argument("capture", type=Path)
@@ -113,8 +114,10 @@ def main():
     ap.add_argument("--b", nargs=2, metavar=("REF", "INPUTS"))
     ap.add_argument("--backend", choices=["triton", "cuda"])
     ap.add_argument("--program", default="cc1128", choices=["3e52f0fd", "cc1128"])
+    ap.add_argument("--block-triton", action="store_true")
     a = ap.parse_args()
     res, out = expected(a) if a.mode == "expected" else graph(a)
+    res["triton_blocked"] = a.block_triton
     res["program"] = a.program
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(res, indent=1))

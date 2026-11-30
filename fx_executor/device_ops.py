@@ -1,8 +1,12 @@
 """Atlas device arithmetic on the GPU, from Chloe Wong's RTL-faithful functional models (GPU ports):
 
-  MXU1      funct_models_ipt.ipt_triton (IPT lane model), K32 ascending, BF16-seeded continuation
-  VPU       funct_models_vector.torch_port TritonLanes (vector lane boxes: add/sub chop, mul RNE, LUT unaries,
-            32-lane row reduces) and its E4M3 encoder (FP8Pack)
+  MXU1      funct_models_ipt.ipt_cuda / ipt_triton (IPT lane model), K32 ascending, BF16-seeded continuation
+  VPU       funct_models_vector.torch_port CudaLanes / TritonLanes (vector lane boxes: add/sub chop, mul RNE, LUT
+            unaries, 32-lane row reduces) and its E4M3 encoder (FP8Pack)
+
+Kernel backend: "cuda" (NVRTC-compiled CUDA C++, nvrtc_kernels) or "triton", bit-identical (checked exhaustively per
+kernel and on whole phases). Chosen per Device: the `backend` argument, else $FX_KERNEL_BACKEND, else DEFAULT_BACKEND.
+The Triton modules are imported only when the Triton backend is selected.
 
 Each function follows the instruction sequence atlascc 3e52f0fd selects for the route, and refuses (DomainError)
 exactly where reference_eval (atlas_mlir_native/reference_eval device.py, placed_device.py) refuses: the admitted
@@ -10,10 +14,12 @@ operand code ranges of each placed route, the softmax score domain, forbidden E4
 """
 from __future__ import annotations
 
+import os
+import sys
+
 import torch
 
 from funct_models_vector.torch_port.vec_torch import bf16_to_e4m3_bits
-from funct_models_vector.torch_port.vec_triton import TritonLanes
 
 from .bits import DomainError, bits16, bits32, const, from_bits16, narrow_rne_words, widen
 
@@ -21,15 +27,49 @@ BF16_ONE = 0x3F80
 SOFTMAX_PAD = 0xC200                     # -32: masked lanes and the pad of a partial last tile
 SENTINEL_F32 = 0xFF7F0000                 # the masked-score sentinel (BF16 minimum finite, widened)
 EXP_RESTORE_RANGE = (-50, 47)             # AQ/exponent_restoration.py:17-19, the direct VPU route
+BACKENDS = ("cuda", "triton")
+DEFAULT_BACKEND = "triton"
+
+
+def resolve_backend(backend: str | None = None) -> str:
+    b = backend or os.environ.get("FX_KERNEL_BACKEND") or DEFAULT_BACKEND
+    if b not in BACKENDS:
+        raise ValueError(f"kernel backend {b!r}: one of {BACKENDS}")
+    return b
+
+
+class _Kernels:
+    """The three kernel entry points the device arithmetic uses, from one backend."""
+
+    def __init__(self, backend: str):
+        self.backend = backend
+        if backend == "cuda":
+            from funct_models_ipt.ipt_cuda.ipt_cuda import ipt_bits_batched
+            from funct_models_vector.torch_port.vec_cuda import CudaLanes, pack_e4m3
+            self.lanes, self.pack_e4m3, self.ipt_bits_batched = CudaLanes(), pack_e4m3, ipt_bits_batched
+        else:
+            from funct_models_ipt.ipt_triton.ipt_triton import ipt_bits_batched
+            from funct_models_vector.torch_port.vec_triton import TritonLanes
+
+            from .kernels import pack_e4m3
+            self.lanes, self.pack_e4m3, self.ipt_bits_batched = TritonLanes(), pack_e4m3, ipt_bits_batched
+
+
+def kernel_backend_info(dev: "Device") -> dict:
+    """Which kernels a Device ran: its backend and the NVRTC kernel launch counts of this process."""
+    from nvrtc_kernels import launch_counts
+    return {"backend": dev.backend, "cuda_launches": launch_counts(), "triton_module_loaded": sys.modules.get("triton") is not None}
 
 
 class Device:
     def __init__(self, variant: str = "b97b2f5", strict_exponents: bool = True, softmax_span: int = 80,
-                 guarded_softmax: bool = False, softmax_rowmax: float = 48.0):
-        from funct_models_ipt.ipt_triton.ipt_triton import VARIANTS
+                 guarded_softmax: bool = False, softmax_rowmax: float = 48.0, backend: str | None = None):
+        from funct_models_ipt.ipt_cuda.ipt_cuda import VARIANTS        # the same table as ipt_triton.VARIANTS
         if variant not in VARIANTS:
             raise ValueError(variant)
         self.variant = variant
+        self.backend = resolve_backend(backend)
+        self.kernels = _Kernels(self.backend)
         self.strict_exponents = strict_exponents
         self.softmax_span = softmax_span          # 80 = atlascc's rowspan80; anything else is DIAGNOSTIC
         self.guarded_softmax = guarded_softmax    # DIAGNOSTIC: atlascc's guarded variant (not the selected route)
@@ -39,7 +79,7 @@ class Device:
         self._checked = set()
         self.track_relaxed = True                 # off for CUDA-graph capture (tracking reads values on the host)
         self.relaxed: dict[str, list[str]] = {}   # node -> strict guards it needed relaxed (diagnostic runs only)
-        self.lanes = TritonLanes()
+        self.lanes = self.kernels.lanes
         self.stats: dict[str, int] = {}
         self.span_records = None                  # list: per softmax node (node, max kept span, empty rows,
                                                   # rows over 80) as device scalars; observation only
@@ -270,8 +310,7 @@ class Device:
                 scale = self._scale_exp(mx, rule)
             self.require((scale >= -127) & (scale <= 127), "activation exponent has no exact supported E8M0 scale")
             shift = scale
-        from .kernels import pack_e4m3
-        codes = pack_e4m3(w, shift.to(torch.int32))        # Chloe's FP8Pack helper (vec_triton._e4m3)
+        codes = self.kernels.pack_e4m3(w, shift.to(torch.int32))   # Chloe's FP8Pack helper (vec_triton._e4m3)
         return codes, scale.to(torch.int32)
 
     @staticmethod
@@ -313,11 +352,10 @@ class Device:
 
     def ipt(self, a: torch.Tensor, w: torch.Tensor):
         """[..., M, K] x [..., N, K] codes -> [..., M, N] BF16 readout words (batch looped)."""
-        from funct_models_ipt.ipt_triton.ipt_triton import ipt_bits_batched
         batch = torch.broadcast_shapes(a.shape[:-2], w.shape[:-2])
         a3 = a.expand(*batch, *a.shape[-2:]).reshape(-1, *a.shape[-2:])
         w3 = w.expand(*batch, *w.shape[-2:]).reshape(-1, *w.shape[-2:])
-        out = ipt_bits_batched(a3, w3, variant=self.variant)
+        out = self.kernels.ipt_bits_batched(a3, w3, variant=self.variant)
         self.count("mxu1_k32_instructions_x32x32",
                    a3.shape[0] * -(-a.shape[-2] // 32) * -(-w.shape[-2] // 32) * -(-a.shape[-1] // 32))
         return out.reshape(*batch, a.shape[-2], w.shape[-2]) & 0xFFFF
