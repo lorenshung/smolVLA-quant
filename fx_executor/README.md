@@ -52,6 +52,32 @@ run), `numba` equals `b97b2f5` on every node, but `model47` differs: 1 word of 1
 nodes. Which variant the silicon implements therefore changes real outputs. That is an open question for the
 atlascc author (its policy says "model47"; its `reference_eval` pins b97b2f5).
 
+## Kernel backends (CUDA and Triton)
+
+The device arithmetic runs on one of two kernel sets, bit-identical to each other:
+
+| | MXU1 | VPU lanes | FP8 pack |
+|---|---|---|---|
+| `cuda` | `funct_models_ipt/ipt_cuda` | `funct_models_vector/torch_port/vec_cuda` (`CudaLanes`) | `vec_cuda.pack_e4m3` |
+| `triton` | `funct_models_ipt/ipt_triton` | `vec_triton` (`TritonLanes`) | `kernels.pack_e4m3` |
+
+Select with `Executor(..., backend=)` / `Device(backend=)`, else `$FX_KERNEL_BACKEND`, else
+`device_ops.DEFAULT_BACKEND`; the CLIs (`verify`, `served_check`, `backend_check`) take `--backend`. Triton is imported
+only when selected. The CUDA kernels are the Triton kernels ported line for line to CUDA C++ (`*.cu` next to each
+Triton file; the systolic array's too, `func_models_sa/systolic_cuda`, though no route uses it).
+
+Toolchain: `nvrtc_kernels` compiles the `.cu` sources at first use with NVRTC 12.8 (the venv's
+`nvidia-cuda-nvrtc-cu12`, which torch 2.11+cu128 ships) straight to an sm_120 CUBIN, caches it under
+`~/.cache/smolvla_quant/nvrtc` (`$NVRTC_KERNEL_CACHE`), and launches through the driver API (`cuLaunchKernel`, ctypes)
+on torch's current stream, so CUDA-graph capture works as for any torch kernel. The system nvcc (12.6) cannot target
+sm_120, and nothing here needs nvcc, a host compiler or an extension build. Options: `-fmad=false -ftz=false
+-prec-div=true -prec-sqrt=true`, never fast math (the Triton kernels compile with `enable_fp_fusion=False`).
+
+`python -m fx_executor.backend_check` checks a whole phase per backend: `expected` (the deploy's
+`reference/expected.npz` on the capture's inputs) and `graph` (one CUDA graph captured on call A, replayed on call B
+and A, each vs eager and the reference). `python -m fx_executor.bench_backends` times both backends per kernel and per
+call.
+
 ## Prefix: atlascc refuses this bundle; diagnostic mode
 
 Under the plan, two input-domain guards fail on the base prefix. The executor raises at both, and so does

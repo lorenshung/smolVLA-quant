@@ -18,12 +18,14 @@ from pathlib import Path
 
 import torch
 
-from nvrtc_kernels import I32, I64, Module
+from nvrtc_kernels import Module
 
 from .luts import UNARY_OPS
 from .vec_torch import TorchLanes, TorchVectorRTLFunctions, e8m0_to_shift, f32_to_bf16_bits
 
-MODULE = Module((Path(__file__).with_name("vec_cuda.cu")).read_text(), "vec_cuda")
+MODULE = Module((Path(__file__).with_name("vec_cuda.cu")).read_text(), "vec_cuda", {
+    "ew_kernel": "ppppqiiii", "row32_kernel": "ppqiii", "fp8_pack_kernel": "pppqii",
+    "fp8_unpack_kernel": "ppqii", "pack_group_kernel": "pppqqi"})
 
 OP_ADD, OP_SUB, OP_MUL, OP_MAX, OP_MIN, OP_LUT = 0, 1, 2, 3, 4, 5
 _BINARY_CODES = {"add": OP_ADD, "sub": OP_SUB, "mul": OP_MUL, "pairmax": OP_MAX, "pairmin": OP_MIN}
@@ -73,7 +75,7 @@ class CudaLanes(TorchLanes):
         out = torch.empty(a.shape, dtype=out_dtype, device=a.device)
         if n:
             MODULE("ew_kernel", a.device.index)((_blocks(n),), (_THREADS,),
-                                                [a, b, lut, out, I64(n), code, _kind(a), _kind(b), _out_kind(out_dtype)])
+                                                [a, b, lut, out, n, code, _kind(a), _kind(b), _out_kind(out_dtype)])
         return out
 
     def row(self, op, a, out_dtype=torch.int32):
@@ -84,7 +86,7 @@ class CudaLanes(TorchLanes):
         out = torch.empty(a.shape[:-1] + (a.shape[-1] // 32,), dtype=out_dtype, device=a.device)
         if rows:
             MODULE("row32_kernel", a.device.index)((_blocks(rows, _THREADS // 32),), (_THREADS,),
-                                                   [a, out, I64(rows), _ROW_CODES[op], _kind(a), _out_kind(out_dtype)])
+                                                   [a, out, rows, _ROW_CODES[op], _kind(a), _out_kind(out_dtype)])
         return out
 
     def fp8_pack(self, low, high, scale_e8m0):
@@ -97,7 +99,7 @@ class CudaLanes(TorchLanes):
         n = out.numel()
         if n:
             MODULE("fp8_pack_kernel", low.device.index)((_blocks(n),), (_THREADS,),
-                                                        [low, high, out, I64(n), e8m0_to_shift(scale_e8m0), _kind(low)])
+                                                        [low, high, out, n, e8m0_to_shift(scale_e8m0), _kind(low)])
         return out
 
     def fp8_unpack(self, slots, scale_e8m0):
@@ -108,7 +110,7 @@ class CudaLanes(TorchLanes):
         n = out.numel()
         if n:
             MODULE("fp8_unpack_kernel", slots.device.index)((_blocks(n),), (_THREADS,),
-                                                            [slots, out, I64(n), e8m0_to_shift(scale_e8m0), _kind(slots)])
+                                                            [slots, out, n, e8m0_to_shift(scale_e8m0), _kind(slots)])
         return out
 
     def execute(self, op, a=None, b=None, imm=0, scale_e8m0=0, row_idx=0):
@@ -145,7 +147,7 @@ def pack_e4m3(words: torch.Tensor, shift: torch.Tensor) -> torch.Tensor:
     out = torch.empty(words.shape, dtype=torch.uint8, device=words.device)
     if n:
         MODULE("pack_group_kernel", words.device.index)((_blocks(n),), (_THREADS,),
-                                                        [words, s, out, I64(n), I64(group), _kind(words)])
+                                                        [words, s, out, n, group, _kind(words)])
     return out
 
 

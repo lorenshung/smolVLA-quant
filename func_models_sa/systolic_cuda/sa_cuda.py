@@ -8,9 +8,10 @@ from pathlib import Path
 
 import torch
 
-from nvrtc_kernels import I64, Module
+from nvrtc_kernels import Module
 
-MODULE = Module((Path(__file__).with_name("sa_cuda.cu")).read_text(), "sa_cuda")
+MODULE = Module((Path(__file__).with_name("sa_cuda.cu")).read_text(), "sa_cuda",
+                {"sa_kernel_bm8": "ppppiiiqqq"})       # AT, WT, SEED, OUT, M, N, K, sak, swk, som
 BM = 8
 
 
@@ -30,8 +31,8 @@ def sa_bits(a_codes: torch.Tensor, w_codes: torch.Tensor, b_codes: torch.Tensor 
     out = torch.empty(M, N, dtype=torch.int32, device=dev)
     if M and N:
         MODULE("sa_kernel_bm8", dev.index)((-(-M // BM), -(-N // 32)), (32, BM),
-                                           [at, wt, seed, out, M, N, K, I64(at.stride(0)), I64(wt.stride(0)),
-                                            I64(out.stride(0))])
+                                           [at, wt, seed, out, M, N, K, at.stride(0), wt.stride(0),
+                                            out.stride(0)])
     if out_e4m3:   # the pop: one elementwise conversion of the final word (as sa_triton)
         se = torch.as_tensor(scale_exp, dtype=torch.int64, device=dev).expand(N)
         out = (_bf16_to_e4m3(out.to(torch.int64), se) & 0xFF).to(torch.int32)

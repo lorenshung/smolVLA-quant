@@ -11,17 +11,17 @@ Arithmetic options are pinned: -fmad=false (no a*b+c contraction into FMA; Trito
 Launches go to torch.cuda.current_stream(), so they are captured by torch.cuda.graph like any torch kernel. Modules
 load on first use (outside a capture: PhaseRunner's warm-up runs do the first calls).
 
-    mod = Module(SOURCE, "name")
-    mod("kernel_name")(grid, block, [tensor, I32(n), I64(stride), ...])
+    mod = Module(SOURCE, "name", {"kernel_name": "ppqi"})      # pointer, pointer, int64, int32
+    mod("kernel_name", device_index)(grid, block, [tensor, tensor, n, flag])
 
-Arguments: torch tensors (device pointer), I32 / I64 / U32 / F32 wrappers, or plain Python ints (int32; out of
-range raises). The kernel signature must match exactly.
+The signature string must match the __global__ parameter list; arguments are packed into one parameter buffer.
 """
 from __future__ import annotations
 
 import ctypes
 import hashlib
 import os
+import struct
 import threading
 from pathlib import Path
 
@@ -106,39 +106,22 @@ def _cache_dir() -> Path:
     return Path(os.environ.get("NVRTC_KERNEL_CACHE", Path.home() / ".cache" / "smolvla_quant" / "nvrtc"))
 
 
-class I32(ctypes.c_int32):
-    pass
-
-
-class I64(ctypes.c_int64):
-    pass
-
-
-class U32(ctypes.c_uint32):
-    pass
-
-
-class F32(ctypes.c_float):
-    pass
-
-
-def _arg(x):
-    if isinstance(x, torch.Tensor):
-        if not x.is_cuda:
-            raise ValueError("kernel tensor arguments must be CUDA tensors")
-        return ctypes.c_void_p(x.data_ptr())
-    if isinstance(x, ctypes._SimpleCData):
-        return x
-    if isinstance(x, bool) or not isinstance(x, int):
-        raise TypeError(f"unsupported kernel argument {type(x).__name__}; wrap scalars in I32/I64/U32/F32")
-    if not -(1 << 31) <= x < (1 << 31):
-        raise OverflowError(f"int argument {x} does not fit int32; pass I64(...)")
-    return ctypes.c_int32(x)
+_FORMATS = {"p": "P", "i": "i", "q": "q", "I": "I", "f": "f"}   # pointer (tensor), int32, int64, uint32, float32
+_CU_LAUNCH_PARAM_END, _CU_LAUNCH_PARAM_BUFFER_POINTER, _CU_LAUNCH_PARAM_BUFFER_SIZE = 0, 1, 2
+_tls = threading.local()
 
 
 class Kernel:
-    def __init__(self, func, ctx, name, device):
+    """One __global__ function. `signature` lists its parameters in order: p pointer (a CUDA tensor), i int32,
+    q int64, I uint32, f float32. Arguments are packed into one parameter buffer with C alignment (struct '@'),
+    which is the layout cuLaunchKernel expects; an int out of its type's range raises (struct.error)."""
+
+    def __init__(self, func, ctx, name, device, signature: str):
         self.func, self.ctx, self.name, self.device = func, ctx, name, device
+        self.signature = signature
+        self._struct = struct.Struct("@" + "".join(_FORMATS[c] for c in signature))
+        self._ptrs = tuple(i for i, c in enumerate(signature) if c == "p")
+        self._size = ctypes.c_size_t(self._struct.size)
         self.launches = 0
 
     def __call__(self, grid, block, args, shared: int = 0, stream=None):
@@ -146,16 +129,29 @@ class Kernel:
         block = tuple(block) + (1,) * (3 - len(block))
         if min(grid) <= 0:
             return
-        vals = [_arg(a) for a in args]
-        ptrs = (ctypes.c_void_p * max(len(vals), 1))(*[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in vals])
-        cu = _load_cuda()
-        cur = ctypes.c_void_p()
-        cu.cuCtxGetCurrent(ctypes.byref(cur))
-        if cur.value != self.ctx.value:
-            _check_cu(cu.cuCtxSetCurrent(self.ctx), "cuCtxSetCurrent")
-        s = (stream or torch.cuda.current_stream(self.device)).cuda_stream
-        _check_cu(cu.cuLaunchKernel(self.func, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared,
-                                    ctypes.c_void_p(s), ptrs, None), f"launch {self.name}")
+        if len(args) != len(self.signature):
+            raise TypeError(f"{self.name}: {len(args)} arguments, signature {self.signature!r}")
+        args = list(args)
+        for i in self._ptrs:
+            t = args[i]
+            if not t.is_cuda:
+                raise ValueError(f"{self.name}: argument {i} must be a CUDA tensor")
+            args[i] = t.data_ptr()
+        buf = ctypes.create_string_buffer(self._struct.pack(*args), self._struct.size)
+        extra = (ctypes.c_void_p * 5)(_CU_LAUNCH_PARAM_BUFFER_POINTER, ctypes.addressof(buf),
+                                      _CU_LAUNCH_PARAM_BUFFER_SIZE, ctypes.addressof(self._size), _CU_LAUNCH_PARAM_END)
+        cu = _cuda
+        if getattr(_tls, "ctx", None) != self.ctx.value:        # once per thread: the module's (primary) context
+            cur = ctypes.c_void_p()
+            cu.cuCtxGetCurrent(ctypes.byref(cur))
+            if cur.value != self.ctx.value:
+                _check_cu(cu.cuCtxSetCurrent(self.ctx), "cuCtxSetCurrent")
+            _tls.ctx = self.ctx.value
+        s = stream.cuda_stream if stream is not None else torch._C._cuda_getCurrentRawStream(self.device)
+        r = cu.cuLaunchKernel(self.func, grid[0], grid[1], grid[2], block[0], block[1], block[2], shared, s, None,
+                              extra)
+        if r:
+            _check_cu(r, f"launch {self.name}")
         self.launches += 1
 
 
@@ -164,8 +160,9 @@ class Module:
 
     registry: list["Module"] = []
 
-    def __init__(self, source: str, name: str, options=OPTIONS):
+    def __init__(self, source: str, name: str, signatures: dict[str, str], options=OPTIONS):
         self.source, self.name, self.options = source, name, tuple(options)
+        self.signatures = dict(signatures)
         self._loaded: dict[int, tuple] = {}       # device index -> (ctx, CUmodule)
         self._kernels: dict[tuple, Kernel] = {}
         Module.registry.append(self)
@@ -220,7 +217,8 @@ class Module:
             f = ctypes.c_void_p()
             _check_cu(_load_cuda().cuModuleGetFunction(ctypes.byref(f), mod, kernel.encode()),
                       f"cuModuleGetFunction {self.name}.{kernel}")
-            k = self._kernels[(kernel, device)] = Kernel(f, ctx, f"{self.name}.{kernel}", device)
+            k = self._kernels[(kernel, device)] = Kernel(f, ctx, f"{self.name}.{kernel}", device,
+                                                         self.signatures[kernel])
         return k
 
     def launches(self) -> dict[str, int]:

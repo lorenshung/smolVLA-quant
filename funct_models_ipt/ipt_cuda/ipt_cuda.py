@@ -9,9 +9,12 @@ from pathlib import Path
 
 import torch
 
-from nvrtc_kernels import I64, Module
+from nvrtc_kernels import Module
 
-MODULE = Module((Path(__file__).with_name("ipt_cuda.cu")).read_text(), "ipt_cuda")
+_SIG = "pppppiiiiqqqqqq"     # A, W, SEED, SE, OUT, M, N, K, T, sam, swn, som, sab, swb, sob
+MODULE = Module((Path(__file__).with_name("ipt_cuda.cu")).read_text(), "ipt_cuda",
+                {f"ipt_{v}_{pop}_bm{bm}": _SIG for v in ("numba", "model47", "b97b2f5") for pop in ("bf16", "e4m3")
+                 for bm in (2, 8)})
 
 # NORM: a tile total shorter than 8 significant bits is normalised; PZERO: BF16 underflow gives +0 (else the lane
 # model's signed underflow tail). Same table as ipt_triton.VARIANTS.
@@ -44,7 +47,7 @@ def _launch(variant, out_e4m3, a, w, seed, se, out, M, N, K, T, strides, B, bloc
         return
     name = f"ipt_{variant}_{'e4m3' if out_e4m3 else 'bf16'}_bm{block_m}"
     grid = (-(-M // block_m), -(-N // 32), B)
-    MODULE(name, a.device.index)(grid, (32, block_m), [a, w, seed, se, out, M, N, K, T, *(I64(s) for s in strides)])
+    MODULE(name, a.device.index)(grid, (32, block_m), [a, w, seed, se, out, M, N, K, T, *strides])
 
 
 def _block_m(M, block_m):
