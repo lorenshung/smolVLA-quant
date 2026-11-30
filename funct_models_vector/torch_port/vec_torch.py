@@ -165,7 +165,9 @@ def e8m0_to_shift(scale_e8m0: int) -> int:
 
 
 def bf16_to_e4m3_bits(bits: torch.Tensor, exp_shift: int) -> torch.Tensor:
-    """fp8_e4m3.bf16_to_e4m3_byte, vectorized (int32 in, int32 bytes out)."""
+    """fp8_e4m3.bf16_to_e4m3_byte, vectorized (int32 in, int32 bytes out). The shift (int or int tensor) is clamped
+    to [-128, 127] as the engine (VectorEngine.scala:53-60) and npu_model's pack_row do: E8M0 byte 255 acts as +127."""
+    exp_shift = exp_shift.clamp(-128, 127) if isinstance(exp_shift, torch.Tensor) else max(-128, min(127, int(exp_shift)))
     b = bits.to(torch.int32) & 0xFFFF
     sign = (b >> 15) & 1
     e = (b >> 7) & 0xFF

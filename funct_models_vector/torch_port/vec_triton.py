@@ -115,7 +115,9 @@ def _tree32(v, R: tl.constexpr):
 
 @triton.jit
 def _e4m3(b, shift):
-    """fp8_e4m3.bf16_to_e4m3_byte on bit patterns."""
+    """fp8_e4m3.bf16_to_e4m3_byte on bit patterns. The shift is clamped to [-128, 127] as the engine's
+    e8m0ToScaleExpClamped (VectorEngine.scala:53-60) and npu_model's pack_row do: E8M0 byte 255 acts as +127."""
+    shift = tl.minimum(tl.maximum(shift, -128), 127)
     sign = (b >> 15) & 1
     e = (b >> 7) & 0xFF
     m = b & 0x7F
