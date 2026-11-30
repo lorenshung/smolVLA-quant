@@ -10,3 +10,6 @@ build/
 *.bin
 *.pt
 *.safetensors
+
+# fetched by scripts/fetch_fpex_model.sh (fpEX has no license file, so it is not vendored)
+/dependencies/fpex/
