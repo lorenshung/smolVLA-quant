@@ -165,7 +165,7 @@ glue on the GPU, deferred domain checks and value freeing.
 
 Reference side (atlasc install, CPU; once per bundle / input set):
 
-    I=/bwrcq/scratch/reednicolas/atlasc-20261119-r13b
+    I=/path/to/atlasc-20261119-r13b
     env -i HOME=$HOME PATH=/usr/bin:/bin bash -c "source $I/activate; \
       python3 -B fx_executor/refeval/prepare.py BUNDLE OUT/capture-dir && \
       python3 -B fx_executor/refeval/plan_dump.py OUT/capture-dir/capture OUT/capture-dir/precision-policy.json OUT/plan && \

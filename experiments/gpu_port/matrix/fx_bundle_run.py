@@ -19,7 +19,8 @@ The sequence is the one atlascc 3e52f0fd lowers these ops to (all on MXU1, the i
   softmax, scaling, masks, norms, activations: unchanged torch ops. The chip's attention is an online softmax with
                static scales and truncating accumulation that needs the compiler's sequence; not modelled here.
 
-usage (from the repo root; needs atlas-torchao's src on ATLAS_TORCHAO_SRC and atlas-arm-sim on ARMSIM_ROOT):
+usage (from the repo root; needs atlas-torchao's src on ATLAS_TORCHAO_SRC, atlas-arm-sim on ARMSIM_ROOT (--chunk) and
+       the fx-bundles-v2 folder on FX_BUNDLES):
   CUDA_VISIBLE_DEVICES=1 python experiments/gpu_port/matrix/fx_bundle_run.py OUT.json [--unit ipt|sa] [--impl triton|torch]
          [--chunk] [--check-encoder]
 """
@@ -38,9 +39,16 @@ import torch.fx
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO))
-TORCHAO = os.environ.get("ATLAS_TORCHAO_SRC", "/scratch/lorenhung/atlas-torchao/src")
-ARMSIM = os.environ.get("ARMSIM_ROOT", "/scratch/lorenhung/atlas-arm-sim")
-BUNDLES = Path(os.environ.get("FX_BUNDLES", "/scratch/lorenhung/fx-bundles-v2"))
+
+
+def need_env(var, what):
+    """A required location: exits naming the variable when it is unset."""
+    if not os.environ.get(var):
+        sys.exit(f"{var} is not set: point it at {what}")
+    return os.environ[var]
+
+
+TORCHAO = need_env("ATLAS_TORCHAO_SRC", "atlas-torchao's src folder (/path/to/atlas-torchao/src)")
 sys.path.insert(0, TORCHAO)
 
 import exporter.atlas_fx_ops  # noqa: E402,F401  registers atlas.* before torch.export.load
@@ -200,7 +208,7 @@ def check_encoder(res):
 
 def step_fixtures(res, device, words_fn):
     from safetensors import safe_open
-    bundle = BUNDLES / "smolvla_libero_denoise_step_hostall"
+    bundle = Path(need_env("FX_BUNDLES", "the FX bundles folder (/path/to/fx-bundles-v2)")) / "smolvla_libero_denoise_step_hostall"
     gm = load(bundle, device)
     f = safe_open(str(bundle / "fx" / "fixtures.safetensors"), "pt")
     keys = list(f.keys())
@@ -242,6 +250,7 @@ def step_fixtures(res, device, words_fn):
 
 def chunk(res, device, words_fn):
     """One action chunk through atlas-arm-sim's host loop (prefix once, 10 denoising steps), plain vs MXU."""
+    ARMSIM = need_env("ARMSIM_ROOT", "an atlas-arm-sim checkout (/path/to/atlas-arm-sim)")
     sys.path.insert(0, ARMSIM)
     os.environ.setdefault("ARMSIM_ATLAS_TORCHAO_SRC", TORCHAO)
     from tools.capture_obs import load as load_obs

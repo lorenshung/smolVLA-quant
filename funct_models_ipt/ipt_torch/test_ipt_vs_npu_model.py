@@ -7,7 +7,7 @@ ipt_row is one 32-wide K tile for one activation row and every lane; the tiles a
 readout as atlascc schedules them (first tile from reset, later tiles seeded with the previous readout).
 Expected: variant "model47" == 47b8599 and variant "numba" == HEAD everywhere, including +0 on BF16 underflow (every
 port variant gives +0 there, as ipt_row does; the RTL can give -0, which the lane model's underflow tail reproduces).
-Signed zeros are reported separately and also counted as mismatches. Needs a git checkout of npu_model (NPU_MODEL_GIT, default /scratch/lorenhung/npu_model).
+Signed zeros are reported separately and also counted as mismatches. Needs a git checkout of npu_model (NPU_MODEL_GIT, default this repo's npu_model submodule).
 
 Run:  CUDA_VISIBLE_DEVICES=1 python -m funct_models_ipt.ipt_torch.test_ipt_vs_npu_model [--impl torch|triton]
 """
@@ -24,11 +24,20 @@ import tempfile
 import numpy as np
 import torch
 
-NPU = os.environ.get("NPU_MODEL_GIT", "/scratch/lorenhung/npu_model")
+NPU = os.environ.get("NPU_MODEL_GIT", os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "npu_model")))
+
+
+def _npu_git():
+    """NPU_MODEL_GIT, checked: git -C on an uninitialised submodule would silently use the superproject."""
+    if not os.path.exists(os.path.join(NPU, ".git")):
+        raise RuntimeError(f"NPU_MODEL_GIT={NPU} is not a git checkout: set NPU_MODEL_GIT to an npu_model clone with "
+                           "b97b2f5 and 47b8599, or run `git submodule update --init npu_model`")
+    return NPU
 
 
 def load_rtl_math(rev: str):
-    src = subprocess.run(["git", "-C", NPU, "show", f"{rev}:npu_model/configs/rtl_math.py"], check=True,
+    src = subprocess.run(["git", "-C", _npu_git(), "show", f"{rev}:npu_model/configs/rtl_math.py"], check=True,
                          capture_output=True, text=True).stdout
     d = tempfile.mkdtemp(prefix=f"rtl_math_{rev}_")
     path = os.path.join(d, "rtl_math.py")

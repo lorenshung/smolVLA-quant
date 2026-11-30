@@ -2,7 +2,7 @@
 program: row reduces, unary tables, add / max, FP8 pack / unpack, the systolic array, and the fused host softmax /
 layer_norm against host_math_cc's torch versions. CUDA-event medians after warm-up, on representative shapes.
 
-  flock /scratch/lorenhung/demo-out/.local-gpu-timing.lock python -m fx_executor.bench_micro OUT.json [--repeats 30]
+  flock /path/to/demo-out/.local-gpu-timing.lock python -m fx_executor.bench_micro OUT.json [--repeats 30]
 """
 from __future__ import annotations
 

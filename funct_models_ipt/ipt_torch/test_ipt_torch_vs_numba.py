@@ -2,11 +2,13 @@
 
 Compares raw output words (uint16), not decoded floats, so E4M3 codes that decode to the same float still count.
 Run:  CUDA_VISIBLE_DEVICES=1 python -m funct_models_ipt.ipt_torch.test_ipt_torch_vs_numba --impl torch|triton [--smolvla]
+--smolvla needs an atlas-arm-sim checkout on ARMSIM_ROOT.
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -166,10 +168,13 @@ def float_cases(rng, device, results):
 
 def smolvla_cases(device, results, n_layers=6):
     """Operands captured from one BF16 action chunk of lerobot/smolvla_libero (atlas-arm-sim LeRobot backend)."""
-    sys.path.insert(0, "/scratch/lorenhung/atlas-arm-sim")
+    armsim = os.environ.get("ARMSIM_ROOT")
+    if not armsim:
+        raise RuntimeError("ARMSIM_ROOT is not set: point it at an atlas-arm-sim checkout (/path/to/atlas-arm-sim)")
+    sys.path.insert(0, armsim)
     from tools.capture_obs import load
     from armsim.policy.lerobot_backend import LeRobotPolicy
-    obs = load("/scratch/lorenhung/atlas-arm-sim/tests/data/libero_obs.npz")[0][1]
+    obs = load(os.path.join(armsim, "tests/data/libero_obs.npz"))[0][1]
     pol = LeRobotPolicy(device="cuda", dtype="bfloat16")
     caught = {}
     hooks = []

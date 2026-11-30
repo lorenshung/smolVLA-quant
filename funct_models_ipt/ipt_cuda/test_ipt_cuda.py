@@ -168,7 +168,12 @@ def main():
     if not a.no_npu:
         from funct_models_ipt.ipt_torch.test_ipt_vs_npu_model import load_rtl_math
         npu = {"model47": load_rtl_math("47b8599"), "b97b2f5": load_rtl_math("b97b2f5")}
-        sys.path.insert(0, os.environ.get("ATLASCC_PY", "/scratch/lorenhung/atlascc-3e52f0f/src/atlas-mlir/python"))
+        cc_py = os.environ.get("ATLASCC_PY") or (os.environ.get("ATLASCC") and
+                                                 os.path.join(os.environ["ATLASCC"], ".atlascc/src/atlas-mlir/python"))
+        if not cc_py:
+            sys.exit("ATLASCC is not set: point it at the atlascc-20261128 install root (/path/to/atlascc-20261128), "
+                     "or ATLASCC_PY at an atlascc install's atlas-mlir python (or pass --no-npu)")
+        sys.path.insert(0, cc_py)
         from atlas_mlir_native.reference_eval import device as ref_device
     k1_exhaustive(npu, ref_device)
     random_shapes(300, 5)

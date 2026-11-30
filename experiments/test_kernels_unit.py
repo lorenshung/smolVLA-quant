@@ -21,8 +21,8 @@ Parallelism note:
   Parallelism kicks in automatically when batch > 1.
 
 Usage:
-  /scratch/chloe.wong/envs/pi0/bin/python experiments/test_kernels_unit.py
-  /scratch/chloe.wong/envs/pi0/bin/python experiments/test_kernels_unit.py --fm ipt_numba,systolic_c
+  /path/to/venv/bin/python experiments/test_kernels_unit.py
+  /path/to/venv/bin/python experiments/test_kernels_unit.py --fm ipt_numba,systolic_c
 """
 import sys, os, argparse
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))

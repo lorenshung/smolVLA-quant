@@ -15,7 +15,10 @@ import torch
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-sys.path.insert(0, os.environ.get("ATLAS_TORCHAO_SRC", "/scratch/lorenhung/atlascc-3e52f0f/src/atlas-torchao/src"))
+if not os.environ.get("ATLAS_TORCHAO_SRC"):
+    sys.exit("ATLAS_TORCHAO_SRC is not set: point it at atlas-torchao's src folder "
+             "(e.g. /path/to/atlascc-3e52f0f/src/atlas-torchao/src)")
+sys.path.insert(0, os.environ["ATLAS_TORCHAO_SRC"])
 import exporter.atlas_fx_ops  # noqa: F401  registers atlas.* for torch.export.load
 
 bundle, out = Path(sys.argv[1]), sys.argv[2]

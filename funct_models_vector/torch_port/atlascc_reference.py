@@ -17,9 +17,9 @@ reference_eval refuses a whole call when one word leaves the route's admitted do
 Refused words are counted apart, with the reason, and never compared.
 
 Environment:
-  ATLASCC_ROOT          atlascc checkout (default /scratch/lorenhung/atlascc-3e52f0f)
-  ATLAS_NPU_MODEL_ROOT  npu_model git checkout at b97b2f5
-                        (default: the r13b install's src/npu_model)
+  ATLASCC_ROOT          atlascc checkout, e.g. /path/to/atlascc-3e52f0f (required)
+  ATLAS_NPU_MODEL_ROOT  npu_model git checkout at b97b2f5, e.g. the r13b install's src/npu_model
+                        (/path/to/atlasc-20261119-r13b/src/npu_model; required)
 Used by test_vs_reference_eval.py and experiments/gpu_port/vector/vs_reference_eval.py.
 """
 from __future__ import annotations
@@ -36,8 +36,6 @@ import torch
 from . import sequences as S
 from .vec_torch import bf16_bits_to_f32, f32_to_bf16_bits
 
-DEFAULT_ATLASCC = "/scratch/lorenhung/atlascc-3e52f0f"
-DEFAULT_NPU_MODEL = "/bwrcq/scratch/reednicolas/atlasc-20261119-r13b/src/npu_model"
 NPU_MODEL_REVISION = "b97b2f5"
 
 # Declarations the SmolVLA plan makes (atlascc planner run on the bundle; reference_eval
@@ -79,8 +77,15 @@ def _git_safe(path: str):
 
 class AtlasccReference:
     def __init__(self, atlascc_root=None, npu_model_root=None):
-        root = Path(atlascc_root or os.environ.get("ATLASCC_ROOT", DEFAULT_ATLASCC))
-        nm = Path(npu_model_root or os.environ.get("ATLAS_NPU_MODEL_ROOT", DEFAULT_NPU_MODEL))
+        root = atlascc_root or os.environ.get("ATLASCC_ROOT")
+        nm = npu_model_root or os.environ.get("ATLAS_NPU_MODEL_ROOT")
+        if not root:
+            raise Unavailable("ATLASCC_ROOT is not set: point it at an atlascc checkout with src/atlas-mlir/python "
+                              "(e.g. /path/to/atlascc-3e52f0f)")
+        if not nm:
+            raise Unavailable("ATLAS_NPU_MODEL_ROOT is not set: point it at an npu_model git checkout at "
+                              f"{NPU_MODEL_REVISION} (e.g. /path/to/atlasc-20261119-r13b/src/npu_model)")
+        root, nm = Path(root), Path(nm)
         py = root / "src" / "atlas-mlir" / "python"
         if not (py / "atlas_mlir_native" / "reference_eval" / "placed_device.py").exists():
             raise Unavailable(f"no atlascc reference_eval under {root}")

@@ -7,7 +7,7 @@
   3. Per call: PhaseRunner eager (wall time to synchronize) and CUDA-graph replay, median of --repeats, per backend.
 
 Run under the shared timing lock (other jobs on the GPU skew timings):
-  flock /scratch/lorenhung/demo-out/.local-gpu-timing.lock python -m fx_executor.bench_backends CAPTURE ROUTES \\
+  flock /path/to/demo-out/.local-gpu-timing.lock python -m fx_executor.bench_backends CAPTURE ROUTES \\
       INPUTS.npz OUT.json [--repeats 20]
 """
 from __future__ import annotations

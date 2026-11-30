@@ -12,7 +12,7 @@ The nc rule bumps the exponent when amax > 448 * 2^s. With s = frexp exponent - 
 which _scale_exp now tests directly; the old limit, torch.ldexp(448, s) on a CUDA float64 tensor, is inexact on this
 GPU (448 * 2^-4 = 27.999999999999996) and gave 1.75 * 2^k maxima an exponent one too high.
 
-Needs ATLASCC_PY (atlascc-20261128's atlas-mlir python). Run:
+Needs ATLASCC_PY (atlascc-20261128's atlas-mlir python; default $ATLASCC/.atlascc/src/atlas-mlir/python). Run:
   CUDA_VISIBLE_DEVICES=0 python -m fx_executor.tests.test_quantize_scale [--out r.json]
 """
 from __future__ import annotations
@@ -28,7 +28,18 @@ import torch
 from fx_executor.bits import DomainError
 from fx_executor.device_ops import Device
 
-sys.path.insert(0, os.environ.get("ATLASCC_PY", "/bwrcq/scratch/reednicolas/atlascc-20261128/.atlascc/src/atlas-mlir/python"))
+
+def _atlascc_py():
+    """ATLASCC_PY, else $ATLASCC/.atlascc/src/atlas-mlir/python (ATLASCC: the atlascc-20261128 install root)."""
+    if os.environ.get("ATLASCC_PY"):
+        return os.environ["ATLASCC_PY"]
+    if os.environ.get("ATLASCC"):
+        return os.path.join(os.environ["ATLASCC"], ".atlascc/src/atlas-mlir/python")
+    sys.exit("ATLASCC is not set: point it at the atlascc-20261128 install root (/path/to/atlascc-20261128), "
+             "or ATLASCC_PY at an atlascc install's atlas-mlir python")
+
+
+sys.path.insert(0, _atlascc_py())
 from atlas_mlir_native.reference_eval import device as ref  # noqa: E402
 
 ROWS = []

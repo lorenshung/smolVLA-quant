@@ -43,9 +43,9 @@ Output — written to <results-dir>/<label>/:
   per_layer.csv      combined matrix + vector RMSE per transformer layer
 
 Usage:
-    LEROBOT_ROOT=/scratch/chloe.wong/lerobot \\
+    LEROBOT_ROOT=/path/to/lerobot \\
     CUDA_VISIBLE_DEVICES=0 \\
-    /scratch/chloe.wong/envs/pi0/bin/python experiments/run_eval.py \\
+    /path/to/venv/bin/python experiments/run_eval.py \\
         --label smolvla_full_v1 \\
         --functional-model ipt_numba \\
         --vec-functional-model vector \\
@@ -76,9 +76,9 @@ sys.path.insert(0, str(_REPO))
 
 # Ensure lerobot is importable
 import os
-_lr = os.environ.get("LEROBOT_ROOT", "/scratch/chloe.wong/lerobot")
-_lr_src = Path(_lr) / "src"
-if _lr_src.exists() and str(_lr_src) not in sys.path:
+_lr = os.environ.get("LEROBOT_ROOT")   # optional: a lerobot checkout; otherwise lerobot must be installed
+_lr_src = Path(_lr) / "src" if _lr else None
+if _lr_src is not None and _lr_src.exists() and str(_lr_src) not in sys.path:
     sys.path.insert(0, str(_lr_src))
 
 from smolvla_inout import (

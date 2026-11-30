@@ -8,7 +8,7 @@ import Triton). Cases: random codes (including subnormal, NaN and 0x7F
 codes), Gaussian operands, ragged K, and tiles whose total cancels below 8 significant bits (where 47b8599 differs).
 
 Needs a git checkout of npu_model with both commits (NPU_MODEL_GIT) and atlascc's atlas-mlir python
-(ATLASCC_PY, default /scratch/lorenhung/atlascc-3e52f0f/src/atlas-mlir/python).
+(ATLASCC_PY, default $ATLASCC/.atlascc/src/atlas-mlir/python; ATLASCC = the atlascc-20261128 install root).
 Run: CUDA_VISIBLE_DEVICES=0 python -m fx_executor.tests.test_ipt_variants [--impl triton|cuda|both]
 """
 from __future__ import annotations
@@ -22,7 +22,18 @@ import torch
 
 from funct_models_ipt.ipt_torch.test_ipt_vs_npu_model import cases, load_rtl_math, ref_bits
 
-sys.path.insert(0, os.environ.get("ATLASCC_PY", "/scratch/lorenhung/atlascc-3e52f0f/src/atlas-mlir/python"))
+
+def _atlascc_py():
+    """ATLASCC_PY, else $ATLASCC/.atlascc/src/atlas-mlir/python (ATLASCC: the atlascc-20261128 install root)."""
+    if os.environ.get("ATLASCC_PY"):
+        return os.environ["ATLASCC_PY"]
+    if os.environ.get("ATLASCC"):
+        return os.path.join(os.environ["ATLASCC"], ".atlascc/src/atlas-mlir/python")
+    sys.exit("ATLASCC is not set: point it at the atlascc-20261128 install root (/path/to/atlascc-20261128), "
+             "or ATLASCC_PY at an atlascc install's atlas-mlir python")
+
+
+sys.path.insert(0, _atlascc_py())
 from atlas_mlir_native.reference_eval import device as ref_device  # noqa: E402
 
 

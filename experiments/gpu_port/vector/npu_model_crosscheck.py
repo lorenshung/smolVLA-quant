@@ -2,7 +2,7 @@
 atlascc instruction sequences on every implementation.
 
 usage: PYTHONPATH=. python experiments/gpu_port/vector/npu_model_crosscheck.py OUT.json [--quick]
-       NPU_MODEL_ROOT=/path/to/npu_model (default /scratch/lorenhung/npu_model)
+       NPU_MODEL_ROOT=/path/to/npu_model (default: this repo's npu_model submodule; needs npu_model/configs/rtl_math.py)
 
 npu_model's RtlNumerics (npu_model/configs/numerics.py) is described as checked against the
 RTL; its unary tables (configs/data/*.bin.gz) are exhaustive RTL outputs. npu_model needs
@@ -34,7 +34,10 @@ from funct_models_vector.torch_port import vec_torch as vt
 from funct_models_vector.torch_port.luts import build_tables
 from funct_models_vector.torch_port.reference import ReferenceLanes
 
-NM_ROOT = Path(os.environ.get("NPU_MODEL_ROOT", "/scratch/lorenhung/npu_model"))
+NM_ROOT = Path(os.environ.get("NPU_MODEL_ROOT", Path(__file__).resolve().parents[3] / "npu_model"))
+if not (NM_ROOT / "npu_model/configs/rtl_math.py").is_file():
+    sys.exit(f"NPU_MODEL_ROOT={NM_ROOT} has no npu_model/configs/rtl_math.py: set NPU_MODEL_ROOT to an npu_model "
+             "checkout that has it (e.g. at b97b2f5)")
 _spec = importlib.util.spec_from_file_location("npu_rtl_math", NM_ROOT / "npu_model/configs/rtl_math.py")
 rtl = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(rtl)

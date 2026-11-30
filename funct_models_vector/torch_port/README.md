@@ -107,9 +107,9 @@ pinned b97b2f5, with the routes the SmolVLA plan selects:
 - mean: the `source_reduction` sum, then the host F32 divide.
 
 The harness then runs the same inputs through `sequences.py` and compares the bits. It finds
-atlascc with `ATLASCC_ROOT` (default `/scratch/lorenhung/atlascc-3e52f0f`) and the npu_model git
-checkout with `ATLAS_NPU_MODEL_ROOT` (default: the r13b install's `src/npu_model`). The test
-skips if either is missing.
+atlascc with `ATLASCC_ROOT` (e.g. `/path/to/atlascc-3e52f0f`) and the npu_model git
+checkout with `ATLAS_NPU_MODEL_ROOT` (e.g. the r13b install's `src/npu_model`). Both are required;
+the test skips, naming the variable, if either is unset or missing.
 
 reference_eval refuses a whole call when any one word is outside the route's admitted domain.
 The compiler's routes declare the same admitted domains. For softmax, the probe notes confirm

@@ -222,10 +222,14 @@ def write_report(run: Path, gates):
             w(f"| prefix, GPU executor eager / CUDA graph (this run) | "
               f"{bench['timings']['prefix_eager']['median']:.3f} / {bench['timings']['prefix_graph']['median']:.3f} | bench |")
         w("")
+    from fx_executor.tests import suite as S
+    repo = env.get("repo") or str(Path(__file__).resolve().parents[2])
+    cc = env.get("atlascc_install") or "/path/to/atlascc-20261128"
     w("## How to rerun\n")
     w("```")
-    w("cd /scratch/lorenhung/smolVLA-quant-tests      # branch tests/exactness-suite")
-    w("fx_executor/tests/run_suite.sh                  # new folder /scratch/lorenhung/demo-out/exactness-suite/run-<time>")
+    w(f"cd {repo}")
+    w(f"export SUITE_PY={env.get('python') or 'python3'} SUITE_DEMO={S.DEMO} ATLASCC={cc} NPU_MODEL_GIT={S.NPU_MODEL_GIT}")
+    w("fx_executor/tests/run_suite.sh                  # new folder ${SUITE_OUT:-./exactness-suite}/run-<time>")
     w("fx_executor/tests/run_suite.sh --only prefix_ref,phase_prefix   # e.g. once the prefix references finish")
     w("SUITE_EXHAUSTIVE=0 fx_executor/tests/run_suite.sh               # recorded 2^32 results instead of rerunning")
     w("python -m fx_executor.tests.suite report RUN_DIR                # rebuild REPORT.md of a run")
@@ -236,5 +240,5 @@ def write_report(run: Path, gates):
       "IPT kernel by its name `ipt_kernel`: a renamed kernel would show as 0 ms (extend `bench.kernel_family`).")
     w("Environment knobs: SUITE_GPU (0), SUITE_LOCK (the shared timing lock), SUITE_REPEATS (7), SUITE_OMP_THREADS (8, "
       "C side of the 2^32 checks), SUITE_PY (the vla venv's python). Every GPU command takes the timing lock. CPU "
-      "references the suite makes itself go to /scratch/lorenhung/demo-out/exactness-suite/refs (made once, reused).\n")
+      f"references the suite makes itself go to {S.REFS} (made once, reused).\n")
     (run / "REPORT.md").write_text("\n".join(L) + "\n")

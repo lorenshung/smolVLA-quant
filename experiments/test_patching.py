@@ -47,7 +47,7 @@ Section 3 — HW Coverage
 
 Usage:
     CUDA_VISIBLE_DEVICES=0 \\
-    /scratch/chloe.wong/envs/pi0/bin/python experiments/test_patching.py \\
+    /path/to/venv/bin/python experiments/test_patching.py \\
         [--section ops|kernels|coverage|all] \\
         [--functional-model ipt_numba]            # default
         [--functional-model ipt_numba,systolic_c] # compare multiple FMs
@@ -71,9 +71,9 @@ from torch.utils._python_dispatch import TorchDispatchMode
 _REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO))
 
-_lr = os.environ.get("LEROBOT_ROOT", "/scratch/chloe.wong/lerobot")
-_lr_src = Path(_lr) / "src"
-if _lr_src.exists() and str(_lr_src) not in sys.path:
+_lr = os.environ.get("LEROBOT_ROOT")   # optional: a lerobot checkout; otherwise lerobot must be installed
+_lr_src = Path(_lr) / "src" if _lr else None
+if _lr_src is not None and _lr_src.exists() and str(_lr_src) not in sys.path:
     sys.path.insert(0, str(_lr_src))
 
 _FIXED_SEED = 42

@@ -12,7 +12,7 @@ Usage:
     # model  = VLAFlowMatching (the patchable nn.Module)
 
 LEROBOT_ROOT must be in sys.path before importing this module, or set via:
-    export LEROBOT_ROOT=/scratch/chloe.wong/lerobot
+    export LEROBOT_ROOT=/path/to/lerobot
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ def _ensure_lerobot_importable() -> None:
                 sys.path.insert(0, str(src))
             return
         raise ImportError(
-            "Cannot import lerobot. Set LEROBOT_ROOT=/scratch/chloe.wong/lerobot "
+            "Cannot import lerobot. Set LEROBOT_ROOT to a lerobot checkout (/path/to/lerobot) "
             "or add lerobot/src to PYTHONPATH."
         )
 

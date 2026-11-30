@@ -26,6 +26,9 @@ Steps (in order):
   report         REPORT.md + gates.json (also: python -m fx_executor.tests.suite report RUN_DIR)
 
 Every GPU command runs under `flock SUITE_LOCK` (shared with other users' timing runs) on GPU SUITE_GPU (0).
+Locations: SUITE_DEMO (required; the demo-out folder with the cc1128 deploys, references and captured calls),
+ATLASCC (or SUITE_ATLASCC; the atlascc-20261128 install root, required by ipt, deploy and prefix_ref; ATLASCC_PY
+overrides its atlas-mlir python), NPU_MODEL_GIT (default: this repo's npu_model submodule).
 """
 from __future__ import annotations
 
@@ -41,13 +44,14 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
 E = os.environ.get
-DEMO = Path(E("SUITE_DEMO", "/scratch/lorenhung/demo-out"))
+if not E("SUITE_DEMO"):
+    sys.exit("SUITE_DEMO is not set: point it at the demo-out folder that holds the cc1128 deploys, the chiploop calls "
+             "and frames and the executor host inputs the suite compares against")
+DEMO = Path(E("SUITE_DEMO"))
 CC = DEMO / "cc1128"
 SUITE_ROOT = Path(E("SUITE_ROOT", str(DEMO / "exactness-suite")))
 REFS = SUITE_ROOT / "refs"
-ATLASCC = Path(E("SUITE_ATLASCC", "/bwrcq/scratch/reednicolas/atlascc-20261128"))
-ATLASCC_PY = ATLASCC / ".atlascc/src/atlas-mlir/python"
-NPU_MODEL_GIT = E("NPU_MODEL_GIT", "/scratch/lorenhung/npu_model")
+NPU_MODEL_GIT = E("NPU_MODEL_GIT", str(REPO / "npu_model"))   # a git checkout with b97b2f5 and 47b8599
 LOCK = E("SUITE_LOCK", str(DEMO / ".local-gpu-timing.lock"))
 GPU = E("SUITE_GPU", "0")
 QAFT_STEP = CC / "01-deploy-qaft_p3-denoise_step/out"
@@ -71,6 +75,20 @@ RECORDED_EXHAUSTIVE = CC / "02-hostmath"
 STEPS = ["env", "ipt", "hostops", "exhaustive", "denoise_ref", "controls", "deploy", "phase_denoise", "prefix_ref",
          "phase_prefix", "bench", "report"]
 RUN: Path = Path()
+
+
+def atlascc_root(required=True):
+    """The atlascc-20261128 install root: SUITE_ATLASCC, else ATLASCC."""
+    root = E("SUITE_ATLASCC") or E("ATLASCC")
+    if not root and required:
+        raise RuntimeError("ATLASCC is not set: point it at the atlascc-20261128 install root "
+                           "(/path/to/atlascc-20261128, with activate and .atlascc/; SUITE_ATLASCC also works)")
+    return Path(root) if root else None
+
+
+def atlascc_py():
+    """atlascc-20261128's atlas-mlir python: ATLASCC_PY, else $ATLASCC/.atlascc/src/atlas-mlir/python."""
+    return Path(E("ATLASCC_PY")) if E("ATLASCC_PY") else atlascc_root() / ".atlascc/src/atlas-mlir/python"
 
 
 # ---------------------------------------------------------------- helpers
@@ -109,7 +127,7 @@ def atlascc(cmd, log, home):
     """A command under the atlascc-20261128 install's Python (clean environment, as `atlascc` runs)."""
     Path(home).mkdir(parents=True, exist_ok=True)
     full = ["env", "-i", f"HOME={home}", "PATH=/usr/bin:/bin", "bash", "-c",
-            f"source {ATLASCC}/activate >/dev/null 2>&1; {cmd}"]
+            f"source {atlascc_root()}/activate >/dev/null 2>&1; {cmd}"]
     t = time.time()
     with open(log, "w") as f:
         f.write("$ " + cmd + "\n")
@@ -149,7 +167,8 @@ def step_env():
                            capture_output=True, text=True).stdout.strip()
     smi = subprocess.run(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total",
                           "--format=csv,noheader"], capture_output=True, text=True).stdout.strip().splitlines()
-    atl = json.loads((ATLASCC / "pins").read_text()) if (ATLASCC / "pins").is_file() else None
+    cc = atlascc_root(required=False)
+    atl = json.loads((cc / "pins").read_text()) if cc and (cc / "pins").is_file() else None
     base = E("SUITE_EXECUTOR_BASE", "5c96334")
     same = subprocess.run(["git", "-C", str(REPO), "diff", "--quiet", base, "--", "fx_executor", ":!fx_executor/tests",
                            ":!fx_executor/README.md"]).returncode == 0
@@ -157,7 +176,7 @@ def step_env():
     env = {"repo": str(REPO), "git_rev": rev, "git_dirty_tracked": bool(dirty), "fx_executor": fx_executor.__file__,
            "python": sys.executable, "torch": torch.__version__, "triton": triton.__version__,
            "suite_gpu": GPU, "nvidia_smi": smi, "loadavg": os.getloadavg(), "cpus": os.cpu_count(),
-           "atlascc_install": str(ATLASCC), "atlascc_pins": atl, "lock": LOCK, "started": time.strftime("%F %T %Z"),
+           "atlascc_install": str(cc) if cc else None, "atlascc_pins": atl, "lock": LOCK, "started": time.strftime("%F %T %Z"),
            "executor_base": base, "executor_equals_base": same,
            "fpex_bf16_exp_model_sha256": sha256(fpex) if fpex.is_file() else None}
     jdump(RUN / "env.json", env)
@@ -166,10 +185,11 @@ def step_env():
 
 
 def step_ipt():
-    dev = ATLASCC_PY / "atlas_mlir_native/reference_eval/device.py"
+    cc_py = atlascc_py()
+    dev = cc_py / "atlas_mlir_native/reference_eval/device.py"
     bundle_dev = QAFT_STEP / "bundle/reference/evaluator/device.py"
     rc = gpu([py(), "-m", "fx_executor.tests.test_ipt_variants"], "ipt.log",
-             {"ATLASCC_PY": str(ATLASCC_PY), "NPU_MODEL_GIT": NPU_MODEL_GIT})
+             {"ATLASCC_PY": str(cc_py), "NPU_MODEL_GIT": NPU_MODEL_GIT})
     rows = []
     for line in (RUN / "ipt.log").read_text().splitlines():
         if line.startswith("{"):

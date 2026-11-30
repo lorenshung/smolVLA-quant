@@ -12,12 +12,13 @@ Compares three implementations of RMSNorm on multiple 32x32 bfloat16 inputs:
 Per-input RMSE table + first-row outputs so differences are visible.
 
 Run:
-    cd /scratch/chloe.wong/npu_model
-    CUDA_VISIBLE_DEVICES=0 /scratch/chloe.wong/npu_model/.venv/bin/python3.14 \\
-        /scratch/chloe.wong/smolVLA/experiments/test_rms_norm_isa_vs_vrf.py
+    cd /path/to/npu_model        # NPU_MODEL_ROOT (default: this repo's npu_model submodule)
+    CUDA_VISIBLE_DEVICES=0 /path/to/npu_model/.venv/bin/python3.14 \\
+        /path/to/smolVLA-quant/experiments/test_rms_norm_isa_vs_vrf.py
 """
 
 import io
+import os
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -27,7 +28,7 @@ import torch
 
 # -- repo roots ---------------------------------------------------------------
 _SMOLVLA = Path(__file__).resolve().parent.parent
-_NPU     = Path("/scratch/chloe.wong/npu_model")
+_NPU     = Path(os.environ.get("NPU_MODEL_ROOT", _SMOLVLA / "npu_model"))
 for p in [str(_SMOLVLA), str(_NPU)]:
     if p not in sys.path:
         sys.path.insert(0, p)

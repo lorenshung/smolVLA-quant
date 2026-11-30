@@ -14,8 +14,8 @@ These are the cases where the ports used to follow the RTL or refuse instead of 
 
 The activation-scale nc rule has its own test (tests/test_quantize_scale.py).
 
-Needs NPU_MODEL_GIT (an npu_model clone with b97b2f5 and 47b8599; default /scratch/lorenhung/npu_model) and ATLASCC_PY
-(atlascc-20261128's atlas-mlir python). Run:
+Needs NPU_MODEL_GIT (an npu_model clone with b97b2f5 and 47b8599; default this repo's npu_model submodule) and ATLASCC_PY
+(atlascc-20261128's atlas-mlir python; default $ATLASCC/.atlascc/src/atlas-mlir/python). Run:
   CUDA_VISIBLE_DEVICES=0 python -m fx_executor.tests.test_numerics_edge [--backends cuda,triton] [--out r.json]
 """
 from __future__ import annotations
@@ -31,8 +31,21 @@ import tempfile
 import numpy as np
 import torch
 
-NPU = os.environ.get("NPU_MODEL_GIT", "/scratch/lorenhung/npu_model")
-sys.path.insert(0, os.environ.get("ATLASCC_PY", "/bwrcq/scratch/reednicolas/atlascc-20261128/.atlascc/src/atlas-mlir/python"))
+NPU = os.environ.get("NPU_MODEL_GIT", os.path.normpath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "npu_model")))
+
+
+def _atlascc_py():
+    """ATLASCC_PY, else $ATLASCC/.atlascc/src/atlas-mlir/python (ATLASCC: the atlascc-20261128 install root)."""
+    if os.environ.get("ATLASCC_PY"):
+        return os.environ["ATLASCC_PY"]
+    if os.environ.get("ATLASCC"):
+        return os.path.join(os.environ["ATLASCC"], ".atlascc/src/atlas-mlir/python")
+    sys.exit("ATLASCC is not set: point it at the atlascc-20261128 install root (/path/to/atlascc-20261128), "
+             "or ATLASCC_PY at its .atlascc/src/atlas-mlir/python")
+
+
+sys.path.insert(0, _atlascc_py())
 from atlas_mlir_native.reference_eval import device as ref_device  # noqa: E402
 
 from fx_executor.device_ops import Device  # noqa: E402
@@ -40,6 +53,14 @@ from fx_executor.device_ops import Device  # noqa: E402
 DEV = "cuda"
 WORDS = np.arange(65536, dtype=np.int64)
 ROWS, FAIL = [], [0]
+
+
+def _npu_git():
+    """NPU_MODEL_GIT, checked: git -C on an uninitialised submodule would silently use the superproject."""
+    if not os.path.exists(os.path.join(NPU, ".git")):
+        raise RuntimeError(f"NPU_MODEL_GIT={NPU} is not a git checkout: set NPU_MODEL_GIT to an npu_model clone with "
+                           "b97b2f5 and 47b8599, or run `git submodule update --init npu_model`")
+    return NPU
 
 
 def npu_package(rev):
@@ -50,7 +71,7 @@ def npu_package(rev):
     open(os.path.join(pkg, "__init__.py"), "w").close()
     open(os.path.join(pkg, "configs", "__init__.py"), "w").close()
     for name in ("rtl_math.py", "numerics.py"):
-        src = subprocess.run(["git", "-C", NPU, "show", f"{rev}:npu_model/configs/{name}"], check=True,
+        src = subprocess.run(["git", "-C", _npu_git(), "show", f"{rev}:npu_model/configs/{name}"], check=True,
                              capture_output=True, text=True).stdout
         open(os.path.join(pkg, "configs", name), "w").write(src)
     sys.path.insert(0, root)

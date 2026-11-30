@@ -11,7 +11,7 @@ usage: PYTHONPATH=. python experiments/gpu_port/vector/bench_vector.py OUT.json 
               with the port's
 
 The chunk runs use atlas-arm-sim's LeRobot backend and saved LIBERO observation
-(ARMSIM_DIR, default /scratch/lorenhung/atlas-arm-sim); atlas-arm-sim needs ARMSIM_ATLAS_TORCHAO_SRC.
+(ARMSIM_DIR = /path/to/atlas-arm-sim, required); atlas-arm-sim needs ARMSIM_ATLAS_TORCHAO_SRC.
 """
 from __future__ import annotations
 
@@ -89,7 +89,9 @@ class _MaskFillTorch:
 
 
 def chunk(dev, with_ref, bf16_mask=True):
-    sys.path.insert(0, os.environ.get("ARMSIM_DIR", "/scratch/lorenhung/atlas-arm-sim"))
+    if not os.environ.get("ARMSIM_DIR"):
+        sys.exit("ARMSIM_DIR is not set: point it at an atlas-arm-sim checkout (/path/to/atlas-arm-sim)")
+    sys.path.insert(0, os.environ["ARMSIM_DIR"])
     from tools.capture_obs import load
     from armsim.policy.lerobot_backend import LeRobotPolicy
     from smolvla_inout.quant_vector import patch_vector_ops, unpatch_vector_ops
