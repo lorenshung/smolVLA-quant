@@ -150,10 +150,16 @@ def step_env():
     smi = subprocess.run(["nvidia-smi", "--query-gpu=index,name,utilization.gpu,memory.used,memory.total",
                           "--format=csv,noheader"], capture_output=True, text=True).stdout.strip().splitlines()
     atl = json.loads((ATLASCC / "pins").read_text()) if (ATLASCC / "pins").is_file() else None
+    base = E("SUITE_EXECUTOR_BASE", "5c96334")
+    same = subprocess.run(["git", "-C", str(REPO), "diff", "--quiet", base, "--", "fx_executor", ":!fx_executor/tests",
+                           ":!fx_executor/README.md"]).returncode == 0
+    fpex = REPO / "dependencies/fpex/model/bf16_exp_model.py"
     env = {"repo": str(REPO), "git_rev": rev, "git_dirty_tracked": bool(dirty), "fx_executor": fx_executor.__file__,
            "python": sys.executable, "torch": torch.__version__, "triton": triton.__version__,
            "suite_gpu": GPU, "nvidia_smi": smi, "loadavg": os.getloadavg(), "cpus": os.cpu_count(),
-           "atlascc_install": str(ATLASCC), "atlascc_pins": atl, "lock": LOCK, "started": time.strftime("%F %T %Z")}
+           "atlascc_install": str(ATLASCC), "atlascc_pins": atl, "lock": LOCK, "started": time.strftime("%F %T %Z"),
+           "executor_base": base, "executor_equals_base": same,
+           "fpex_bf16_exp_model_sha256": sha256(fpex) if fpex.is_file() else None}
     jdump(RUN / "env.json", env)
     print(json.dumps({k: env[k] for k in ("git_rev", "git_dirty_tracked", "fx_executor", "torch", "triton")}))
     return []

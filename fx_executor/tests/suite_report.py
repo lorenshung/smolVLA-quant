@@ -30,10 +30,17 @@ def reference_timings(run: Path):
     if r:
         rows.append(("denoise_step, stock reference_eval, deployed SelectedDecisions, capture inputs", r.get("seconds"),
                      str(S.DEPLOY_REF)))
+    import subprocess
     for f, ref, _, state in S.prefix_refs():
         r = _load(ref / "record.json")
-        rows.append((f"prefix, stock reference_eval: frame {f}", r.get("seconds") if r else None,
-                     f"{ref} ({state})"))
+        secs = r.get("seconds") if r else None
+        if r is None and state == "RUNNING":
+            pids = subprocess.run(["pgrep", "-f", f"python3 -B .*run_ref_cc.py .*{ref}"], capture_output=True,
+                                  text=True).stdout.split()
+            el = [int(subprocess.run(["ps", "-o", "etimes=", "-p", p], capture_output=True, text=True).stdout or 0)
+                  for p in pids]
+            state = f"RUNNING, {max(el) / 3600:.2f} h so far at report time" if el else state
+        rows.append((f"prefix, stock reference_eval: frame {f}", secs, f"{ref} ({state})"))
     return rows
 
 
@@ -49,6 +56,16 @@ def write_report(run: Path, gates):
       f"torch {env.get('torch', '?')}, triton {env.get('triton', '?')}; atlascc install `{env.get('atlascc_install', '?')}`.")
     w(f"GPU {env.get('suite_gpu', '?')} at start: {'; '.join(env.get('nvidia_smi', []))}; load average "
       f"{', '.join(f'{x:.1f}' for x in env.get('loadavg', []))} on {env.get('cpus', '?')} CPUs.\n")
+    if "executor_equals_base" in env:
+        w(f"Executor code (fx_executor minus tests/ and README) "
+          f"{'is identical to' if env['executor_equals_base'] else 'DIFFERS from'} `{env['executor_base']}`; the suite "
+          "tests the checkout it sits in.")
+    st = _load(run / "deploy/deploy_state.json")
+    if st:
+        w(f"Deploy `01-deploy-qaft_p3-denoise_step` at run time: "
+          f"{st['deploy_status'] if isinstance(st['deploy_status'], str) else st['deploy_status'].get('status')}"
+          " (its reference stage had finished; the gates read only finished files).")
+    w("")
     counts = {s: sum(g["status"] == s for g in gates) for s in ("PASS", "FAIL", "PENDING", "RECORDED")}
     w(f"**{counts['PASS']} PASS, {counts['FAIL']} FAIL, {counts['PENDING']} PENDING, {counts['RECORDED']} RECORDED.** "
       "Zero tolerance: words are raw BF16 / F32 / integer result words; a gate passes only with 0 mismatching words "
@@ -64,8 +81,9 @@ def write_report(run: Path, gates):
         t = bench["timings"]
         cfg = bench["config"]
         w("## Speed\n")
-        w(f"{bench['gpu']}, torch {bench['torch']}. **Timings are on a contended GPU**: another user's job keeps it "
-          "busy, so the utilization column (nvidia-smi, 200 ms samples during the block, all processes) is part of "
+        w(f"{bench['gpu']}, torch {bench['torch']}. **Timings are on a contended GPU and CPU**: another user's job "
+          "keeps the GPU busy and the 40-CPU host ran at the load average shown (eager mode is CPU-dispatch bound), "
+          "so the utilization column (nvidia-smi, 200 ms samples during the block, all processes) is part of "
           f"each number. Median of {cfg['repeats']} timed repeats after {cfg['warmup']} warm-up runs; wall time with "
           "a device synchronize around each repeat.\n")
         w("| phase | eager median s (min) | CUDA graph median s (min) | graph speedup | GPU util % during eager / graph "
@@ -175,6 +193,22 @@ def write_report(run: Path, gates):
               f"{gk.get('prefix', {}).get('launches', 0) + 10 * gk.get('denoise_step', {}).get('launches', 0):,} kernels "
               "per chunk (host binary32 composites, casts, VPU lane ops, quantize) and the gaps between them. "
               "Profile kernel durations were measured in separate replays on the same contended GPU.\n")
+            # the other half: the largest non-IPT node classes by eager kernel time (prefix + 10 steps)
+            ek = prof.get("eager_kernels", {})
+            per = {}
+            for ph, mult in (("prefix", 1), ("denoise_step", 10)):
+                for c, v in ek.get(ph, {}).get("by_class", {}).items():
+                    per.setdefault(c, [0.0, 0])
+                    per[c][0] += mult * v["kernel_us"] / 1e6
+                    per[c][1] += mult * v["launches"]
+            top = sorted(per.items(), key=lambda kv: -kv[1][0])[:3]
+            if top:
+                w("The other half, by node class (eager kernel time per chunk, launches): " + "; ".join(
+                    f"{c.replace('host_f32_composite:', 'host composite ')} {s * 1e3:.0f} ms in {n:,} launches"
+                    for c, (s, n) in top) + ". These composites are Python loops of one-element-wide torch ops "
+                  "(layer_norm's Welford update, softmax's left-to-right max / sum), so fusing each into one kernel "
+                  "that keeps the same operation order is the other lever, and it also removes most of the eager "
+                  "dispatch overhead. For scale: the 3e52f0fd program's graph chunk was 1.38 s (README, another day).\n")
     rt = reference_timings(run)
     if rt:
         w("## Reference timings (context)\n")
@@ -196,6 +230,10 @@ def write_report(run: Path, gates):
     w("SUITE_EXHAUSTIVE=0 fx_executor/tests/run_suite.sh               # recorded 2^32 results instead of rerunning")
     w("python -m fx_executor.tests.suite report RUN_DIR                # rebuild REPORT.md of a run")
     w("```")
+    w("The suite tests the checkout it sits in. To test another executor branch (e.g. a CUDA port), merge "
+      "`tests/exactness-suite` into it and run the same command there. Needs the git-ignored "
+      "`dependencies/fpex/model/bf16_exp_model.py` (run_suite.sh says where to copy it from). The profile finds the "
+      "IPT kernel by its name `ipt_kernel`: a renamed kernel would show as 0 ms (extend `bench.kernel_family`).")
     w("Environment knobs: SUITE_GPU (0), SUITE_LOCK (the shared timing lock), SUITE_REPEATS (7), SUITE_OMP_THREADS (8, "
       "C side of the 2^32 checks), SUITE_PY (the vla venv's python). Every GPU command takes the timing lock. CPU "
       "references the suite makes itself go to /scratch/lorenhung/demo-out/exactness-suite/refs (made once, reused).\n")

@@ -10,4 +10,7 @@ RUN="/scratch/lorenhung/demo-out/exactness-suite/run-$(date +%Y%m%d-%H%M%S)"
 if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then RUN="$1"; shift; fi
 case "$RUN" in /*) ;; *) RUN="$PWD/$RUN" ;; esac
 cd "$REPO"
+# git-ignored dependency of funct_models_vector (lane_boxes/exp.py); copy it from another smolVLA-quant checkout
+FPEX="$REPO/dependencies/fpex/model/bf16_exp_model.py"
+[ -f "$FPEX" ] || { echo "missing $FPEX (git-ignored): cp /scratch/lorenhung/smolVLA-quant-cc1128/dependencies/fpex/model/bf16_exp_model.py $FPEX" >&2; exit 2; }
 exec "$PY" -m fx_executor.tests.suite "$RUN" "$@"
