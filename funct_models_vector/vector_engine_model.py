@@ -91,9 +91,9 @@ _VLI_SINGLE_BANK_OPS = {"vliCol", "vliOne"}
 
 
 def _rsum_node_add(a_bits: int, b_bits: int) -> int:
-    """rsum tree node (AddRawFN1, VPUAddRawAddSub.scala:96-101): +inf + -inf is -inf (sign OR), not NaN."""
-    if (a_bits & 0x7FFFFFFF) == 0x7F800000 == (b_bits & 0x7FFFFFFF) and (a_bits ^ b_bits) & 0x80000000:
-        return 0xFF800000
+    """rsum tree node: a plain FP32 add, so +inf + -inf is NaN (canonicalised at the BF16 rounding), as npu_model's
+    RtlNumerics.row_sum. The RTL's tree node (AddRawFN1 in SumRedu.scala, invalidExc tied low at :123/:153; sign = OR) gives -inf for
+    +inf + -inf; npu_model's RtlNumerics.row_sum (the oracle) gives NaN, so this follows npu_model."""
     return fp.fp32_bits_add(a_bits, b_bits)
 
 

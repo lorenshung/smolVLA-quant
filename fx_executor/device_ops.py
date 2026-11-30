@@ -26,7 +26,6 @@ from .bits import DomainError, bits16, bits32, const, from_bits16, narrow_rne_wo
 BF16_ONE = 0x3F80
 SOFTMAX_PAD = 0xC200                     # -32: masked lanes and the pad of a partial last tile
 SENTINEL_F32 = 0xFF7F0000                 # the masked-score sentinel (BF16 minimum finite, widened)
-EXP_RESTORE_RANGE = (-50, 47)             # AQ/exponent_restoration.py:17-19, the direct VPU route
 BACKENDS = ("cuda", "triton")
 DEFAULT_BACKEND = "cuda"                 # every equality check passed on both (demo-out/cuda-port)
 
@@ -62,7 +61,7 @@ def kernel_backend_info(dev: "Device") -> dict:
 
 
 class Device:
-    def __init__(self, variant: str = "b97b2f5", strict_exponents: bool = True, softmax_span: int = 80,
+    def __init__(self, variant: str = "b97b2f5", softmax_span: int = 80,
                  guarded_softmax: bool = False, softmax_rowmax: float = 48.0, backend: str | None = None):
         from funct_models_ipt.ipt_cuda.ipt_cuda import VARIANTS        # the same table as ipt_triton.VARIANTS
         if variant not in VARIANTS:
@@ -70,7 +69,6 @@ class Device:
         self.variant = variant
         self.backend = resolve_backend(backend)
         self.kernels = _Kernels(self.backend)
-        self.strict_exponents = strict_exponents
         self.softmax_span = softmax_span          # 80 = atlascc's rowspan80; anything else is DIAGNOSTIC
         self.guarded_softmax = guarded_softmax    # DIAGNOSTIC: atlascc's guarded variant (not the selected route)
         self.softmax_rowmax = float(softmax_rowmax)  # 48 = rowspan80's row-maximum bound; anything else is DIAGNOSTIC
@@ -362,16 +360,25 @@ class Device:
                    a3.shape[0] * -(-a.shape[-2] // 32) * -(-w.shape[-2] // 32) * -(-a.shape[-1] // 32))
         return out.reshape(*batch, a.shape[-2], w.shape[-2]) & 0xFFFF
 
+    @staticmethod
+    def pow2_bf16(e: torch.Tensor) -> torch.Tensor:
+        """BF16 word of 2^e as reference_eval's readout_bf16 forms it: bf16_bits(np.ldexp(float32(1), clip(e, -1000,
+        1000))), i.e. float32 2^e (inf from 128, subnormal down to 2^-149, 0 below by RNE) rounded RNE to BF16:
+        e >= 128 -> +inf, [-126, 127] -> normal, [-133, -127] -> subnormal 1 << (e + 133), <= -134 -> +0."""
+        e = e.clamp(-1000, 1000)
+        sub = torch.ones_like(e) << (e + 133).clamp(0, 6)
+        return torch.where(e >= 128, 0x7F80, torch.where(e >= -126, (e + 127) << 7,
+                                                         torch.where(e >= -133, sub, 0))).to(torch.int32)
+
     def restore(self, words, lhs_exp, rhs_exp):
-        """Exponent restoration (AQ/exponent_restoration.py:309-400): (readout * 2^lhs) * 2^rhs, two BF16 vmuls
-        by exact powers of two, row (activation) factor first, then the column (weight) factor."""
-        for e in (lhs_exp, rhs_exp):
-            if self.strict_exponents:
-                self.require((e >= EXP_RESTORE_RANGE[0]) & (e <= EXP_RESTORE_RANGE[1]),
-                             "exponent outside [-50, 47]: atlascc takes the scalar fallback or refuses")
-        lf = ((lhs_exp + 127) << 7).to(torch.int32)
-        rf = ((rhs_exp + 127) << 7).to(torch.int32)
-        return self.ew("mul", self.ew("mul", words, lf.expand(words.shape)), rf.expand(words.shape))
+        """Exponent restoration as atlascc reference_eval's device._contraction evaluates it for every exponent:
+        readout_bf16(acc, lhs + rhs) = vmul(readout, BF16(2^(lhs + rhs))), one BF16 multiply (RNE, HardFloat NaN).
+        atlascc's program does two vmuls, (readout * 2^lhs) * 2^rhs, for factors in [-50, 47] (exponent_restoration
+        fast_factor_range; [-18, 15] under an epilogue precision) and a scalar path otherwise; reference_eval models
+        both as this single multiply. On every readout the IPT can produce (zero, or |readout| in [2^-36, 2^32)) the
+        two forms agree for factors in [-50, 47]; this one is bit-exact to reference_eval on all words and exponents."""
+        e = lhs_exp.to(torch.int64) + rhs_exp.to(torch.int64)
+        return self.ew("mul", words, self.pow2_bf16(e).expand(words.shape))
 
     def contraction(self, a, ax, b, bx, b_constant=False):
         """device._contraction: a [..., M, K], b [..., N, K] codes; ax over rows, bx over b's rows (columns)."""

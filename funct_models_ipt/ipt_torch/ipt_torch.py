@@ -78,8 +78,10 @@ def _aligned_to_bf16(total, anchor, variant: str = "numba"):
     variant "model47": npu-model 47b8599 rtl_math.ipt_row (the arithmetic atlascc 3e52f0fd pins): a total with fewer than
     8 significant bits is not normalised (its low 7 bits become the mantissa field) and an underflow gives +0
     instead of the RTL underflow tail. npu-model 19caa5c moved to the numba behaviour. variant "b97b2f5" (npu-model
-    b97b2f5, pinned by atlascc 3e52f0fd's reference_eval): normalised as "numba", underflow +0 as "model47"."""
-    norm, pzero = variant != "model47", variant != "numba"
+    b97b2f5, pinned by atlascc's reference_eval): normalised as "numba". Every variant gives +0 on underflow, as
+    npu_model's ipt_row does; the RTL can give -0 there (the lane model's _underflow_tail, kept for reference; see
+    ipt_triton.VARIANTS), so "numba" now equals "b97b2f5"."""
+    norm, pzero = variant != "model47", True
     sign = (total < 0).to(torch.int64)
     a = total.abs()
     _, L = torch.frexp(a.to(torch.float64))      # a == m * 2^L, m in [0.5, 1): L = bit length (exact)

@@ -52,15 +52,14 @@ __device__ __forceinline__ int rne(float p) {
 __device__ __forceinline__ int key(int b) { return (b & 0x8000) ? ((~b) & 0xFFFF) : (b ^ 0x8000); }
 __device__ __forceinline__ int unkey(int k) { return (k & 0x8000) ? (k ^ 0x8000) : ((~k) & 0xFFFF); }
 
-// rsum tree node: FP32 add, +inf + -inf = -inf (VectorEngineModel._rsum_node_add)
-__device__ __forceinline__ float node(float x, float y) {
-    u32 ux = __float_as_uint(x), uy = __float_as_uint(y);
-    bool opp = ((ux & 0x7FFFFFFFu) == 0x7F800000u) && ((uy & 0x7FFFFFFFu) == 0x7F800000u) && (((ux ^ uy) >> 31) != 0);
-    return opp ? __uint_as_float(0xFF800000u) : __fadd_rn(x, y);
-}
+// rsum tree node: FP32 add, +inf + -inf = NaN, as npu_model's RtlNumerics.row_sum (VectorEngineModel._rsum_node_add).
+// The RTL's node (AddRawFN1 in SumRedu.scala, invalidExc tied low at :123/:153; sign = OR) gives -inf there instead.
+__device__ __forceinline__ float node(float x, float y) { return __fadd_rn(x, y); }
 
-// fp8_e4m3.bf16_to_e4m3_byte on bit patterns (vec_triton._e4m3)
+// fp8_e4m3.bf16_to_e4m3_byte on bit patterns (vec_triton._e4m3). The shift is clamped to [-128, 127] as the engine's
+// e8m0ToScaleExpClamped (VectorEngine.scala:53-60) and npu_model's pack_row do: E8M0 byte 255 acts as +127.
 __device__ __forceinline__ int e4m3(int b, int shift) {
+    shift = min(max(shift, -128), 127);
     int sign = (b >> 15) & 1;
     int e = (b >> 7) & 0xFF;
     int m = b & 0x7F;

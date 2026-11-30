@@ -18,7 +18,7 @@ How each op family is ported:
     (bf16_ordered_key); with a total order on bit patterns, the tree order cannot change
     the result.
   - rsum: VectorEngineModel._exec_row_reduce: 32 lanes widened to FP32, adjacent-pair
-    tree (0,1),(2,3),... for 5 levels, +inf + -inf = -inf at a node, final FP32 -> BF16
+    tree (0,1),(2,3),... for 5 levels, +inf + -inf = NaN at a node (npu_model), final FP32 -> BF16
     RNE.
   - csum / cmax / cmin: stream_col_reduce, sequential over rows, vectorized over columns.
   - fp8pack / fp8unpack: fp8_e4m3 conversions in integer arithmetic, the engine's E8M0
@@ -116,9 +116,10 @@ def pairmin_bits(a, b):
 
 
 def _rsum_node(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    s = x + y
-    opp_inf = torch.isinf(x) & torch.isinf(y) & (torch.signbit(x) != torch.signbit(y))
-    return torch.where(opp_inf, torch.full_like(s, float("-inf")), s)
+    """rsum tree node: FP32 add (+inf + -inf = NaN), as npu_model's RtlNumerics.row_sum. The RTL's tree node
+    (AddRawFN1 in SumRedu.scala, invalidExc tied low at :123/:153; sign = OR) gives -inf for +inf + -inf;
+    npu_model (the oracle) gives NaN, so this follows npu_model."""
+    return x + y
 
 
 def rsum32_bits(bits32: torch.Tensor) -> torch.Tensor:
@@ -164,7 +165,9 @@ def e8m0_to_shift(scale_e8m0: int) -> int:
 
 
 def bf16_to_e4m3_bits(bits: torch.Tensor, exp_shift: int) -> torch.Tensor:
-    """fp8_e4m3.bf16_to_e4m3_byte, vectorized (int32 in, int32 bytes out)."""
+    """fp8_e4m3.bf16_to_e4m3_byte, vectorized (int32 in, int32 bytes out). The shift (int or int tensor) is clamped
+    to [-128, 127] as the engine (VectorEngine.scala:53-60) and npu_model's pack_row do: E8M0 byte 255 acts as +127."""
+    exp_shift = exp_shift.clamp(-128, 127) if isinstance(exp_shift, torch.Tensor) else max(-128, min(127, int(exp_shift)))
     b = bits.to(torch.int32) & 0xFFFF
     sign = (b >> 15) & 1
     e = (b >> 7) & 0xFF

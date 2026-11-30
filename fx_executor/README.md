@@ -17,6 +17,7 @@ checked byte for byte against atlascc's own `reference_eval`.
 | `host_ops.py` | RV64 host C arithmetic as eager torch: IEEE f32 RNE, BF16 adds exact, no CPU-scalar shortcuts |
 | `verify.py` | byte comparison against a `run_ref` dump: `isolated` (teacher-forced per node) or `run` (free-running) |
 | `tests/test_ipt_variants.py` | IPT variants vs npu-model 47b8599 / b97b2f5 and `reference_eval`'s MXU1 chain |
+| `tests/test_numerics_edge.py` | edge cases vs npu-model b97b2f5 / `reference_eval`, both backends + torch port: IPT underflow (every seed, every variant), row sum of +-inf, FP8Pack at every E8M0 byte, exponent restoration over the full exponent range |
 | `tests/traps.py` | negative controls: near-miss implementations and how many words they change |
 | `dump_all.py` + `refeval/check_all.py` | sharded per-node check: every node evaluated by `reference_eval.evaluate` on a one-node graph fed the executor's values (same decisions, splits and relaxations as `run_ref`), in parallel processes. All nodes matching implies the sequential run matches (induction over source order); minutes instead of hours for a prefix |
 | `dump_nodes.py` + `refeval/check_nodes.py` | the same for chosen nodes |
@@ -25,7 +26,7 @@ checked byte for byte against atlascc's own `reference_eval`.
 
 | route (atlascc plan) | executor |
 |---|---|
-| `already_quantized` (qlinear, qk, pv) | IPT kernel (CUDA or Triton), K32 ascending, BF16-seeded continuation, M/N/K zero padded; then `(readout * 2^lhs) * 2^rhs` as two `vmul`s; f32 outputs widened exactly. Exponents outside [-50, 47] refuse (atlascc takes a scalar fallback or refuses). |
+| `already_quantized` (qlinear, qk, pv) | IPT kernel (CUDA or Triton), K32 ascending, BF16-seeded continuation, M/N/K zero padded; then `readout * BF16(2^(lhs + rhs))` as one `vmul`, `reference_eval`'s `readout_bf16` for every exponent (atlascc's two-vmul fast path for factors in [-50, 47] gives the same words on every readout the IPT produces; outside it atlascc takes a scalar path, which `reference_eval` models the same way); f32 outputs widened exactly. |
 | `activation_quantize_device`, `static_quantize`, `dynamic_quantize` | one implementation: BF16 words (F32 rounded RNE), static or group-amax exponent (`ref`/`nc`), refused outside +-127, FP8Pack with byte `exp + 127` (Chloe's encoder) |
 | `pointwise` (bf16 mul) | `vmul`, operand codes 0 or [0x2000, 0x5f00], finite normal result |
 | `pointwise_math` rsqrt / silu | `vrecip(vsqrt(x))`; `vmul(x, vrecip(vadd(1, vexp(-x))))`, inputs narrowed RNE, results widened |
@@ -39,13 +40,17 @@ anchor-aligned total to BF16:
 
 | variant | short totals (< 8 significant bits) | BF16 underflow | what it is |
 |---|---|---|---|
-| `numba` | normalised | the lane model's signed underflow tail (can give -0) | Chloe's audited lane model (`ipt_numba`), = npu-model after 19caa5c except the signed zero |
+| `numba` | normalised | +0 | Chloe's audited lane model (`ipt_numba`) with npu-model's +0 underflow; now identical to `b97b2f5` (see below) |
 | `model47` | not normalised (low bits used as the mantissa) | +0 | npu-model 47b8599, the commit atlascc's MXU1 policy name ("model47") refers to |
 | `b97b2f5` (default) | normalised | +0 | npu-model b97b2f5, the commit atlascc 3e52f0fd's `reference_eval` pins and cross-checks its MXU1 integer chain against |
 
 `tests/test_ipt_variants.py`: `b97b2f5` == npu-model b97b2f5 == `reference_eval.device.matmul_codes`; `model47` ==
 npu-model 47b8599; they differ on tiles whose total cancels below 8 bits. BF16 underflow is unreachable from E4M3
-operands (the smallest nonzero total is far above 2^-126), so `numba` and `b97b2f5` agree on every reachable input.
+operands (the smallest nonzero total is far above 2^-126). Every variant gives +0 there, as npu-model's `ipt_row`
+does; the RTL can give -0 on a negative total that underflows to a zero fraction (`FPUtils.alignedIntToIEEE` keeps
+the sign of a clamped zero, `AnchorAccumulationTree.scala:126-129` sanitizes only subnormal and NaN), which the
+lane model's `_underflow_tail` reproduces and the ports keep only for reference (seed 0x8001, no products: npu-model
+and the ports 0x0000, RTL 0x8000). So `numba` and `b97b2f5` are identical.
 On the denoise steps (base, p1, the 10 chunk steps) all three give identical words. On the base prefix (diagnostic
 run), `numba` equals `b97b2f5` on every node, but `model47` differs: 1 word of 12,582,912 at n690 (vision layer 1
 `qk_matmul`; 0xB7200000 vs 0xB7000000, a tile total that cancels below 8 bits), cascading to 218 words in 111
@@ -229,10 +234,9 @@ peak GPU memory 1.06 GB.
 
 Notes on scope:
 
-* **Guards the executor adds.** Besides `reference_eval`'s guards, the executor refuses exponents outside [-50, 47]
-  at exponent restoration (atlascc's direct-route range, `exponent_restoration.py:17-19`; `reference_eval` does not
-  check it; never triggered here). The GELU input domain is my reading of `gelu.py:43-52`, mirrored in the
-  reference adapter.
+* **Guards the executor adds.** None at exponent restoration any more: outside [-50, 47] the executor computes
+  `reference_eval`'s single multiply instead of refusing (`Device.restore`, `tests/test_numerics_edge.py`). The GELU
+  input domain is my reading of `gelu.py:43-52`, mirrored in the reference adapter.
 * **The guarded floor.** In diagnostic mode the floor `vmaximum(s, 1)` is also applied to the unmasked vision
   softmaxes. It is a no-op on nonempty rows (they hold an exp(0) = 1 lane, and chopped adds of nonnegative partials
   never drop below it). Measured: the diagnostic dump equals the strict reference on all 150 nodes before n697,
