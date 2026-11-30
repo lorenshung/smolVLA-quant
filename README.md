@@ -21,17 +21,31 @@ bundle from atlas-torchao's FP8 export. Run from the repo root.
 ```bash
 scripts/fetch_fpex_model.sh                                  # once: the fpEX exp model (not tracked)
 CC=/bwrcq/scratch/reednicolas/atlascc-20261128               # atlascc install (BWRC path)
-atl() { env -i HOME=$HOME PATH=/usr/bin:/bin bash -c "source $CC/activate && $*"; }
 
-atl atlascc deploy BUNDLE -o DEPLOY                                       # 1. compile (CPU)
-atl python3 -B fx_executor/refeval/run_ref_cc.py DEPLOY REF               # 2. routes + reference (CPU)
-python -m fx_executor.verify run DEPLOY/capture REF out.json --program cc1128   # 3. run on GPU, compare
+# 1. compile (CPU; atlascc runs in a clean env so your venv does not leak in)
+env -i HOME=$HOME PATH=/usr/bin:/bin bash -c "source $CC/activate && atlascc deploy BUNDLE -o DEPLOY"
+# 2. routes + reference (CPU)
+env -i HOME=$HOME PATH=/usr/bin:/bin bash -c "source $CC/activate && python3 -B fx_executor/refeval/run_ref_cc.py DEPLOY REF"
+# 3. run on the GPU and compare
+python -m fx_executor.verify run DEPLOY/capture REF out.json --program cc1128
 ```
 
 Pass: `mismatched_words`, `nodes_with_mismatch` and `problems` are all 0 in `out.json`. The exit code is 1 because of
 the RoPE buffer writes, which are left uncompared.
-Closed loop in LIBERO: atlas-ft `scripts/chip_eval.sh`. Details: `fx_executor/README.md` and atlas-ft
-`docs/numerics-gpu.md`.
+**Run the MuJoCo arm (LIBERO) on it:** every policy call goes to the executor over the chip link. Use the atlas-ft
+harness, with `prefix` and `denoise_step` deployed and routed as above. `FX_OUT:LABEL` is the bundles' folder from
+atlas-ft `scripts/fx_export.sh`.
+
+```bash
+git clone --recurse-submodules -b chip/atlascc-20261128 git@github.com:ucb-ee290c/atlas-ft.git && cd atlas-ft
+export EXECUTOR_SRC=/path/to/smolVLA-quant EVAL_OUT_ROOT=/path/to/out CHIP_PROGRAM=cc1128 \
+  CC_PREFIX_DEPLOY=PREFIX_DEPLOY CC_PREFIX_ROUTES=PREFIX_REF/routes.json \
+  CC_STEP_DEPLOY=STEP_DEPLOY     CC_STEP_ROUTES=STEP_REF/routes.json
+scripts/chip_eval.sh executor FX_OUT:LABEL CHECKPOINT 1 run1 --video   # 1 episode -> out/run1/{summary.json,videos/}
+```
+
+Simulator paths (armsim venv, LIBERO assets) come from atlas-ft `scripts/env.sh`; override them in `.env.local`.
+Details: `fx_executor/README.md` and atlas-ft `docs/numerics-gpu.md`.
 
 ## What it simulates
 
