@@ -5,9 +5,9 @@
 
 ipt_row is one 32-wide K tile for one activation row and every lane; the tiles are chained here through the BF16
 readout as atlascc schedules them (first tile from reset, later tiles seeded with the previous readout).
-Expected: variant "model47" == 47b8599 and variant "numba" == HEAD everywhere except a signed zero on BF16 underflow
-(numba's underflow tail can give -0; ipt_row gives +0), which needs a tile total below 2^-126 and is counted
-separately. Needs a git checkout of npu_model (NPU_MODEL_GIT, default /scratch/lorenhung/npu_model).
+Expected: variant "model47" == 47b8599 and variant "numba" == HEAD everywhere, including +0 on BF16 underflow (every
+port variant gives +0 there, as ipt_row does; the RTL can give -0, which the lane model's underflow tail reproduces).
+Signed zeros are reported separately and also counted as mismatches. Needs a git checkout of npu_model (NPU_MODEL_GIT, default /scratch/lorenhung/npu_model).
 
 Run:  CUDA_VISIBLE_DEVICES=1 python -m funct_models_ipt.ipt_torch.test_ipt_vs_npu_model [--impl torch|triton]
 """
@@ -105,7 +105,7 @@ if __name__ == "__main__":
             ref = refs[v]
             diff = got != ref
             signed_zero = diff & ((got | ref) & 0x7FFF == 0)
-            row[f"{v}_mismatches"] = int((diff & ~signed_zero).sum())
+            row[f"{v}_mismatches"] = int(diff.sum())
             row[f"{v}_signed_zero_only"] = int(signed_zero.sum())
         results.append(row)
         print(json.dumps(row), flush=True)

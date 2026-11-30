@@ -2,7 +2,7 @@
 
   model47  == npu-model 47b8599 rtl_math.ipt_row (chained over K32 tiles through the BF16 readout)
   b97b2f5  == npu-model b97b2f5 rtl_math.ipt_row == reference_eval device.matmul_codes(unit="mxu1")
-  numba    == b97b2f5 except a signed zero on BF16 underflow (counted separately)
+  numba    == b97b2f5 (every variant gives +0 on BF16 underflow, as npu-model does; signed zeros count as mismatches)
 and the Triton and CUDA kernels == the torch port for every variant (--impl triton|cuda|both; cuda alone does not
 import Triton). Cases: random codes (including subnormal, NaN and 0x7F
 codes), Gaussian operands, ragged K, and tiles whose total cancels below 8 significant bits (where 47b8599 differs).
@@ -66,8 +66,8 @@ def main():
                 ref = refs["model47" if v == "model47" else "b97b2f5"]
                 diff = got != ref
                 sz = diff & (((got | ref) & 0x7FFF) == 0)
-                row[f"{v}_{tag}mismatch"] = int((diff & ~sz).sum()) + (int(sz.sum()) if v != "numba" else 0)
-                row[f"{v}_{tag}signed_zero_only"] = int(sz.sum()) if v == "numba" else 0
+                row[f"{v}_{tag}mismatch"] = int(diff.sum())
+                row[f"{v}_{tag}signed_zero_only"] = int(sz.sum())      # included in the mismatch count
                 bad += row[f"{v}_{tag}mismatch"] + row[f"{v}_{impl}_vs_torch"]
             if len(outs) == 2:
                 row[f"{v}_cuda_vs_triton"] = int((outs["cuda"] != outs["triton"]).sum())

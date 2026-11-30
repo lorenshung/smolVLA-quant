@@ -39,13 +39,17 @@ anchor-aligned total to BF16:
 
 | variant | short totals (< 8 significant bits) | BF16 underflow | what it is |
 |---|---|---|---|
-| `numba` | normalised | the lane model's signed underflow tail (can give -0) | Chloe's audited lane model (`ipt_numba`), = npu-model after 19caa5c except the signed zero |
+| `numba` | normalised | +0 | Chloe's audited lane model (`ipt_numba`) with npu-model's +0 underflow; now identical to `b97b2f5` (see below) |
 | `model47` | not normalised (low bits used as the mantissa) | +0 | npu-model 47b8599, the commit atlascc's MXU1 policy name ("model47") refers to |
 | `b97b2f5` (default) | normalised | +0 | npu-model b97b2f5, the commit atlascc 3e52f0fd's `reference_eval` pins and cross-checks its MXU1 integer chain against |
 
 `tests/test_ipt_variants.py`: `b97b2f5` == npu-model b97b2f5 == `reference_eval.device.matmul_codes`; `model47` ==
 npu-model 47b8599; they differ on tiles whose total cancels below 8 bits. BF16 underflow is unreachable from E4M3
-operands (the smallest nonzero total is far above 2^-126), so `numba` and `b97b2f5` agree on every reachable input.
+operands (the smallest nonzero total is far above 2^-126). Every variant gives +0 there, as npu-model's `ipt_row`
+does; the RTL can give -0 on a negative total that underflows to a zero fraction (`FPUtils.alignedIntToIEEE` keeps
+the sign of a clamped zero, `AnchorAccumulationTree.scala:126-129` sanitizes only subnormal and NaN), which the
+lane model's `_underflow_tail` reproduces and the ports keep only for reference (seed 0x8001, no products: npu-model
+and the ports 0x0000, RTL 0x8000). So `numba` and `b97b2f5` are identical.
 On the denoise steps (base, p1, the 10 chunk steps) all three give identical words. On the base prefix (diagnostic
 run), `numba` equals `b97b2f5` on every node, but `model47` differs: 1 word of 12,582,912 at n690 (vision layer 1
 `qk_matmul`; 0xB7200000 vs 0xB7000000, a tile total that cancels below 8 bits), cascading to 218 words in 111

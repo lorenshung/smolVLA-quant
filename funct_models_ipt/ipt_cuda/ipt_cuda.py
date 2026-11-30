@@ -16,9 +16,13 @@ MODULE = Module((Path(__file__).with_name("ipt_cuda.cu")).read_text(), "ipt_cuda
                 {f"ipt_{v}_{pop}_bm{bm}": _SIG for v in ("numba", "model47", "b97b2f5") for pop in ("bf16", "e4m3")
                  for bm in (2, 8)})
 
-# NORM: a tile total shorter than 8 significant bits is normalised; PZERO: BF16 underflow gives +0 (else the lane
-# model's signed underflow tail). Same table as ipt_triton.VARIANTS.
-VARIANTS = {"numba": dict(NORM=True, PZERO=False), "model47": dict(NORM=False, PZERO=True),
+# NORM: a tile total shorter than 8 significant bits is normalised. PZERO: BF16 underflow gives +0. Every variant
+# uses PZERO, as npu_model's rtl_math.ipt_row does (b97b2f5, the oracle). The RTL can instead give -0 on a negative
+# total that underflows to a zero fraction (FPUtils.alignedIntToIEEE clamps the recoded exponent to 0 and keeps the
+# sign; AnchorAccumulationTree.scala:126-129 sanitizes only subnormal and NaN), which the lane model's underflow
+# tail (_underflow_tail) reproduces; no variant selects it. With PZERO, "numba" equals "b97b2f5".
+# Same table as ipt_triton.VARIANTS.
+VARIANTS = {"numba": dict(NORM=True, PZERO=True), "model47": dict(NORM=False, PZERO=True),
             "b97b2f5": dict(NORM=True, PZERO=True)}
 
 
