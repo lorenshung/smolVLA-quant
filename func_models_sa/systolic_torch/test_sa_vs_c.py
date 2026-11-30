@@ -5,7 +5,7 @@ The reference is called at the code level: E4M3 bytes in, raw uint16 output word
 systolic_array_linear.h:sa_linear_call), so no float rescale is involved. Also reports how often the IPT unit gives a
 different word than the SA unit on the same operands.
 
-Run:  CUDA_VISIBLE_DEVICES=1 python -m func_models_sa.systolic_torch.test_sa_vs_c --impl torch|triton
+Run:  CUDA_VISIBLE_DEVICES=1 python -m func_models_sa.systolic_torch.test_sa_vs_c --impl torch|triton|cuda
 """
 from __future__ import annotations
 
@@ -119,12 +119,15 @@ def ipt_vs_sa(results, rng, device):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
-    ap.add_argument("--impl", choices=["torch", "triton"], default="torch")
+    ap.add_argument("--impl", choices=["torch", "triton", "cuda"], default="torch")
     ap.add_argument("--out")
     a = ap.parse_args()
     if a.impl == "triton":
         from func_models_sa.systolic_triton import sa_bits as triton_sa_bits
         IMPL = triton_sa_bits
+    elif a.impl == "cuda":
+        from func_models_sa.systolic_cuda import sa_bits as cuda_sa_bits
+        IMPL = cuda_sa_bits
     rng = np.random.default_rng(0)
     results = []
     t0 = time.time()

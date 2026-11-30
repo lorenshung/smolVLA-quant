@@ -22,4 +22,8 @@ include = [
     "funct_models_vector*",
     "funct_models_ipt*",
     "func_models_sa*",
+    "nvrtc_kernels*",
 ]
+
+[tool.setuptools.package-data]
+"*" = ["*.cu"]

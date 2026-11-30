@@ -10,6 +10,7 @@ that the executor never produced (or a shape/dtype difference) counts as a failu
 where reference_eval completed.
 
 usage: python -m fx_executor.verify {isolated,run} CAPTURE REF_DIR OUT.json [--stop-after NODE] [--variant V]
+       [--backend cuda|triton]
 """
 from __future__ import annotations
 
@@ -214,11 +215,14 @@ def main():
     ap.add_argument("--diag-softmax-rowmax", type=float, default=48.0, help="DIAGNOSTIC: softmax row-maximum bound (48)")
     ap.add_argument("--program", default="3e52f0fd", choices=["3e52f0fd", "cc1128"],
                     help="which atlascc program the routes come from (cc1128: atlascc-20261128, refeval/run_ref_cc.py)")
+    ap.add_argument("--backend", choices=["cuda", "triton"], help="kernel backend (default: $FX_KERNEL_BACKEND or "
+                    "device_ops.DEFAULT_BACKEND)")
     a = ap.parse_args()
     t0 = time.time()
     ref = Reference(a.ref)
     ex = Executor(a.capture, a.routes or a.ref / "routes.json", variant=a.variant, softmax_span=a.diag_softmax_span,
-                  guarded_softmax=a.diag_guarded_softmax, softmax_rowmax=a.diag_softmax_rowmax, program=a.program)
+                  guarded_softmax=a.diag_guarded_softmax, softmax_rowmax=a.diag_softmax_rowmax, program=a.program,
+                  backend=a.backend)
     if ex.diagnostic:
         print("DIAGNOSTIC MODE (not atlascc's admitted domains):", ex.diagnostic, flush=True)
     extra = {"mode": a.mode, "capture": str(a.capture), "program": a.program, "inputs": str(a.inputs) if a.inputs else None}
@@ -243,6 +247,8 @@ def main():
                                             if ref.record.get("status") == "REFUSED" else None})
         if agreement is False:
             res["ok"] = False
+    from .device_ops import kernel_backend_info
+    res["kernel_backend"] = kernel_backend_info(ex.dev)
     a.out.parent.mkdir(parents=True, exist_ok=True)
     a.out.write_text(json.dumps(res, indent=1))
     print(json.dumps({k: v for k, v in res.items() if k != "per_kind"}, indent=1))
