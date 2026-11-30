@@ -73,9 +73,16 @@ on torch's current stream, so CUDA-graph capture works as for any torch kernel. 
 sm_120, and nothing here needs nvcc, a host compiler or an extension build. Options: `-fmad=false -ftz=false
 -prec-div=true -prec-sqrt=true`, never fast math (the Triton kernels compile with `enable_fp_fusion=False`).
 
+On the CUDA backend the two launch-heavy host binary32 composites of the cc1128 program, `softmax_f32` and
+`layer_norm_bf16` (the pinned torch CPU wheel's BF16 Welford), run as fused kernels (`host_math_cuda.cu`, one thread
+per row) instead of one torch launch per step (`host_math_cc`, which the Triton backend keeps): the same binary32 /
+binary64 operations in the same order, `fma32` included (its binary64 adds written as torch's `fma(+-1, b, a)`).
+`tests/test_host_math_cuda.py` compares them with `host_math_cc` (expf_cr on all 2^32 inputs).
+
 `python -m fx_executor.backend_check` checks a whole phase per backend: `expected` (the deploy's
 `reference/expected.npz` on the capture's inputs) and `graph` (one CUDA graph captured on call A, replayed on call B
-and A, each vs eager and the reference). `python -m fx_executor.bench_backends` times both backends per kernel and per
+and A, each vs eager and the reference) and `cross` (both backends free-running, every node's words compared: for
+phases without a reference dump). `python -m fx_executor.bench_backends` times both backends per kernel and per
 call.
 
 Checks (zero tolerance; outputs in /scratch/lorenhung/demo-out/cuda-port/):
@@ -89,17 +96,26 @@ Checks (zero tolerance; outputs in /scratch/lorenhung/demo-out/cuda-port/):
 | 3e52f0fd base denoise (device softmax, row reduces) | 210,363,445 | 0 |
 | deploy `reference/expected.npz` (capture inputs) | 1,600 (sha256 equal) | 0 |
 | CUDA graph captured on call 00001, replayed on 00095 then 00001, vs eager and reference | 3 x 1,600 | 0 |
+| fused softmax / layer_norm vs host_math_cc (`test_host_math_cuda`; expf_cr all 2^32 inputs) | 4,385,424,220 | 0 |
+| prefix frame 030, CUDA (+ fused host math) vs Triton (+ torch host math), every node (`backend_check cross`) | 4,517,953,514 | 0 |
+| quantizer scale / codes vs reference_eval, every BF16 magnitude x {ref, nc} (`test_quantize_scale`) | 6,229,176 | 0 |
+| exactness suite (branch tests/exactness-suite merged), CUDA default | 40 gates PASS | 0 FAIL, 3 PENDING (prefix references still running) |
 
-Speed on the RTX PRO 6000 (GPU shared with another job at ~90% utilization, so absolute numbers are contended),
-cc1128 denoise call, medians of 30 (`bench_backends`, demo-out/cuda-port/07-speed):
+Speed on the RTX PRO 6000, `bench_backends` (demo-out/cuda-port/13-speed). The GPU and host are shared with another
+user's job, so every number is contended and run-to-run spread is large (eager most of all: it is CPU-dispatch bound).
+Kernel rows: each launch shape of a real call timed alone with CUDA events, median of 30 (prefix 7), summed over the
+call's launches. Call rows: the whole phase through PhaseRunner, median of 30 (prefix 7). The `triton` backend also
+uses host_math_cc's torch softmax / layer_norm; `cuda` the fused kernels.
 
-| | Triton | CUDA |
-|---|---:|---:|
-| IPT kernels per call (148 launches) | 19.6 ms | 10.6 ms |
-| vector ew kernels per call (344) | 1.0 ms | 0.8 ms |
-| FP8 pack per call (180) | 0.7 ms | 0.7 ms |
-| whole call, CUDA graph replay | 90.5 ms | 79.6 ms |
-| whole call, eager | 298 ms | 246 ms |
+| | denoise call 00001 Triton / CUDA | call 00095 Triton / CUDA | prefix frame 030 Triton / CUDA |
+|---|---:|---:|---:|
+| IPT kernels per call | 19.6 / 10.6 ms (148 launches) | 19.7 / 10.8 ms | 833 / 480 ms (334 launches) |
+| vector ew + FP8 pack kernels per call | 1.6 / 1.4 ms | 10.7 / 7.2 ms (noisy) | 8.8 / 10.2 ms |
+| whole call, CUDA graph replay | 75.9 / 60.0 ms | 86.0 / 64.6 ms | 2290 / 1082 ms |
+| whole call, eager | 241 / 185 ms | 255 / 195 ms | 3618 / 1232 ms |
+
+The exactness suite's chunk (prefix + 10 denoise steps, CUDA graphs) went from 2.97 s (run-01-full, Triton) to 1.70 s
+(demo-out/cuda-port/11-exactness-suite, CUDA default), on the same contended GPU.
 
 ## Prefix: atlascc refuses this bundle; diagnostic mode
 
