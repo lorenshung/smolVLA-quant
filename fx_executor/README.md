@@ -152,8 +152,13 @@ Every other node goes through stock `reference_eval` handlers.
 The strict denoise rungs use the step capture's own inputs: atlas-torchao's fixture, whose K / V came from torch,
 not from a chip prefix.
 
-Per chunk on the RTX PRO 6000 (shared): eager 3.6 s, CUDA graphs 1.38 s (prefix about 0.7 s of IPT kernel time);
-peak GPU memory 1.06 GB.
+Per chunk on the RTX PRO 6000 (shared), 3e52f0fd program: eager 3.6 s, CUDA graphs 1.38 s (prefix about 0.7 s of IPT
+kernel time); peak GPU memory 1.06 GB.
+
+atlascc-20261128 program (`--program cc1128`, `tests/run_suite.sh`, run 2026-11-29 on a contended GPU): chunk eager
+6.8 s, CUDA graphs 2.97 s (prefix 2.16 s, denoise step 0.080 s); peak 1.05 GB eager. Per chunk under graphs the IPT
+kernel is 1.33 s of 2.71 s kernel time; the host binary32 composites (layer_norm's Welford loop above all: 364k
+elementwise launches in the prefix) are most of the rest. Report: /scratch/lorenhung/demo-out/exactness-suite/REPORT.md.
 
 Notes on scope:
 
