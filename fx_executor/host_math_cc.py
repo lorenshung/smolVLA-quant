@@ -45,11 +45,10 @@ def fma32(a, b, c):
     r = s.to(F32)
     mid = (s.view(torch.int64) & ((1 << 29) - 1)) == (1 << 28)
     fix = mid & (e != 0) & torch.isfinite(s)
-    if bool(fix.any()):
-        up = torch.nextafter(s, torch.full_like(s, float("inf"))).to(F32)
-        down = torch.nextafter(s, torch.full_like(s, float("-inf"))).to(F32)
-        r = torch.where(fix & (e > 0), up, torch.where(fix & (e < 0), down, r))
-    return r
+    # no host sync: both neighbours are computed for every lane and selected where a midpoint needs it
+    up = torch.nextafter(s, torch.full_like(s, float("inf"))).to(F32)
+    down = torch.nextafter(s, torch.full_like(s, float("-inf"))).to(F32)
+    return torch.where(fix & (e > 0), up, torch.where(fix & (e < 0), down, r))
 
 
 _L2E = 1.442695040888963407359924681001892137426645954152985934135449406931
@@ -144,7 +143,10 @@ def torch_f32_sum(x: torch.Tensor) -> torch.Tensor:
     count = length // 8
     if not count:
         return _cascade(rows).reshape(outer)
-    lanes = [_cascade(rows[:, lane:count * 8:8].contiguous()) for lane in range(8)]
+    R = rows.shape[0]
+    # the 8 lane cascades are independent row sums: run them as one batch of 8R rows (lane-major)
+    stacked = torch.cat([rows[:, lane:count * 8:8] for lane in range(8)], 0).contiguous()
+    lanes = list(_cascade(stacked).reshape(8, R))
     if length % 8:
         tail = rows[:, count * 8]
         for column in range(count * 8 + 1, length):
