@@ -62,7 +62,7 @@ The device arithmetic runs on one of two kernel sets, bit-identical to each othe
 | `triton` | `funct_models_ipt/ipt_triton` | `vec_triton` (`TritonLanes`) | `kernels.pack_e4m3` |
 
 Select with `Executor(..., backend=)` / `Device(backend=)`, else `$FX_KERNEL_BACKEND`, else
-`device_ops.DEFAULT_BACKEND`; the CLIs (`verify`, `served_check`, `backend_check`) take `--backend`. Triton is imported
+`device_ops.DEFAULT_BACKEND` (`cuda`; `FX_KERNEL_BACKEND=triton` for the Triton kernels); the CLIs (`verify`, `served_check`, `backend_check`) take `--backend`. Triton is imported
 only when selected. The CUDA kernels are the Triton kernels ported line for line to CUDA C++ (`*.cu` next to each
 Triton file; the systolic array's too, `func_models_sa/systolic_cuda`, though no route uses it).
 
@@ -77,6 +77,29 @@ sm_120, and nothing here needs nvcc, a host compiler or an extension build. Opti
 `reference/expected.npz` on the capture's inputs) and `graph` (one CUDA graph captured on call A, replayed on call B
 and A, each vs eager and the reference). `python -m fx_executor.bench_backends` times both backends per kernel and per
 call.
+
+Checks (zero tolerance; outputs in /scratch/lorenhung/demo-out/cuda-port/):
+
+| check | words compared | CUDA mismatches |
+|---|---:|---:|
+| vector kernels vs Triton and torch (`test_vec_cuda`): all 2^32 BF16 pairs x add/sub/mul/max/min, every unary table x 2^16 codes x 5 input dtypes, FP8 pack/unpack x 256 scales, ... | 22,435,804,461 per pair | 0 |
+| IPT vs Triton, torch, npu-model, reference_eval (`test_ipt_cuda`, `test_ipt_variants`): K=1 all act x weight x bias codes per variant x pop x block, random ragged / batched / cancellation | 262,877,360 | 0 |
+| systolic array vs Triton and torch (`test_sa_cuda`) / vs the C model (`test_sa_vs_c --impl cuda`) | 68,774,765 / 42,901 | 0 |
+| cc1128 denoise calls 00001 and 00095 vs stock reference_eval (`verify run`, Triton not importable) | 209,431,445 each | 0 |
+| 3e52f0fd base denoise (device softmax, row reduces) | 210,363,445 | 0 |
+| deploy `reference/expected.npz` (capture inputs) | 1,600 (sha256 equal) | 0 |
+| CUDA graph captured on call 00001, replayed on 00095 then 00001, vs eager and reference | 3 x 1,600 | 0 |
+
+Speed on the RTX PRO 6000 (GPU shared with another job at ~90% utilization, so absolute numbers are contended),
+cc1128 denoise call, medians of 30 (`bench_backends`, demo-out/cuda-port/07-speed):
+
+| | Triton | CUDA |
+|---|---:|---:|
+| IPT kernels per call (148 launches) | 19.6 ms | 10.6 ms |
+| vector ew kernels per call (344) | 1.0 ms | 0.8 ms |
+| FP8 pack per call (180) | 0.7 ms | 0.7 ms |
+| whole call, CUDA graph replay | 90.5 ms | 79.6 ms |
+| whole call, eager | 298 ms | 246 ms |
 
 ## Prefix: atlascc refuses this bundle; diagnostic mode
 

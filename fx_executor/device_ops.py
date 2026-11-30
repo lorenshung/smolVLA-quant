@@ -28,7 +28,7 @@ SOFTMAX_PAD = 0xC200                     # -32: masked lanes and the pad of a pa
 SENTINEL_F32 = 0xFF7F0000                 # the masked-score sentinel (BF16 minimum finite, widened)
 EXP_RESTORE_RANGE = (-50, 47)             # AQ/exponent_restoration.py:17-19, the direct VPU route
 BACKENDS = ("cuda", "triton")
-DEFAULT_BACKEND = "triton"
+DEFAULT_BACKEND = "cuda"                 # every equality check passed on both (demo-out/cuda-port)
 
 
 def resolve_backend(backend: str | None = None) -> str:
