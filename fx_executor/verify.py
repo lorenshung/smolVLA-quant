@@ -145,11 +145,11 @@ def summarize(rows, ref, ex, t0, extra):
     return out
 
 
-def isolated(ex: Executor, ref: Reference, only=None):
+def isolated(ex: Executor, ref: Reference, only=None, supplied=None):
     env = RefEnv(ref, ex.nodes, ex.device)
     rows = []
     from .executor import load_inputs
-    inputs = load_inputs(ex.capture, ex.nodes, ex.device)
+    inputs = load_inputs(ex.capture, ex.nodes, ex.device, supplied)
     last = max(i for i, n in enumerate(ex.nodes) if n["id"] in ref.index)     # a --stop-after reference ends early
     for node in ex.nodes[:last + 1]:
         if only and node["id"] not in only:
@@ -212,16 +212,18 @@ def main():
     ap.add_argument("--diag-softmax-span", type=int, default=80, help="DIAGNOSTIC: softmax span bound (atlascc: 80)")
     ap.add_argument("--diag-guarded-softmax", action="store_true", help="DIAGNOSTIC: guarded empty softmax rows")
     ap.add_argument("--diag-softmax-rowmax", type=float, default=48.0, help="DIAGNOSTIC: softmax row-maximum bound (48)")
+    ap.add_argument("--program", default="3e52f0fd", choices=["3e52f0fd", "cc1128"],
+                    help="which atlascc program the routes come from (cc1128: atlascc-20261128, refeval/run_ref_cc.py)")
     a = ap.parse_args()
     t0 = time.time()
     ref = Reference(a.ref)
     ex = Executor(a.capture, a.routes or a.ref / "routes.json", variant=a.variant, softmax_span=a.diag_softmax_span,
-                  guarded_softmax=a.diag_guarded_softmax, softmax_rowmax=a.diag_softmax_rowmax)
+                  guarded_softmax=a.diag_guarded_softmax, softmax_rowmax=a.diag_softmax_rowmax, program=a.program)
     if ex.diagnostic:
         print("DIAGNOSTIC MODE (not atlascc's admitted domains):", ex.diagnostic, flush=True)
-    extra = {"mode": a.mode, "capture": str(a.capture)}
+    extra = {"mode": a.mode, "capture": str(a.capture), "program": a.program, "inputs": str(a.inputs) if a.inputs else None}
     if a.mode == "isolated":
-        rows = isolated(ex, ref)
+        rows = isolated(ex, ref, supplied=a.inputs)
         res = summarize(rows, ref, ex, t0, extra)
     else:
         rows, error, secs = free_run(ex, ref, a.stop_after, a.inputs)

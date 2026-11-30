@@ -20,6 +20,7 @@ import numpy as np
 import torch
 
 from . import host_ops as H
+from . import host_math_cc as HM
 from .bits import DomainError, bits16, bits32, from_bits16, from_numpy_raw, narrow_rne_words, tdtype
 from .device_ops import Device
 from .functionalize import functionalize
@@ -98,7 +99,8 @@ def _args(args, kwargs, names, defaults=None):
 
 class Executor:
     def __init__(self, capture: Path, routes: Path | dict, device="cuda", variant="b97b2f5", strict_exponents=True,
-                 softmax_span=80, guarded_softmax=False, softmax_rowmax=48.0):
+                 softmax_span=80, guarded_softmax=False, softmax_rowmax=48.0, program="3e52f0fd"):
+        self.program = program                    # "cc1128": atlascc-20261128's selected program (host f32 ops)
         self.capture = Path(capture)
         self.device = torch.device(device)
         self.nodes, self.frecord = load_graph(self.capture)
@@ -154,6 +156,10 @@ class Executor:
         split = route.get("split")
         routes = route.get("selected_routes") or []
         execution = route.get("execution")
+        if self.program == "cc1128":
+            hit = self.cc1128(t, args, kwargs, routes, execution, route)
+            if hit is not NotImplemented:
+                return hit
         if split == "aten.mean.dim":
             return self.mean_split(args, kwargs)
         if split == "aten.mul.Tensor":
@@ -179,6 +185,61 @@ class Executor:
             alpha = kwargs.get("alpha", 1)
             return H.binary(BINARY[t], args[0], args[1], alpha=alpha)
         return self.layout(t, args, kwargs)
+
+    def cc1128(self, t, args, kwargs, routes, execution, route):
+        """atlascc-20261128 routes that differ from 3e52f0fd's: host binary32 composites (reference_eval host.py,
+        ported in host_math_cc) and promoted source arithmetic composed as numerical stages (reference_eval
+        stages._call_promoted_mul: exact BF16->F32 cast, host F32 op, RNE narrowing for a scalar or in-place
+        destination), which is the host binary op on the promoted operands. Anything else: NotImplemented."""
+        if route.get("stages") or (route.get("stages") is None and execution == "device"
+                                   and routes == ["source_exact_float_device", "source_float_arithmetic"]):
+            if t in ("aten.add.Tensor", "aten.mul.Tensor", "aten.sub.Tensor", "aten.add_.Tensor", "aten.mul_.Tensor"):
+                if kwargs.get("alpha", 1) != 1:
+                    raise DomainError("staged source arithmetic with alpha is unqualified")
+                return H.binary(t.split(".")[1].rstrip("_"), args[0], args[1])
+            if t == "aten.to.dtype" and node_is_functionalized_add_(route):
+                # functionalize split a promoted in-place add_ into id~add (here: host F32 add of the exactly widened
+                # operands) and id = to.dtype(id~add, bf16), the declared exact-float narrowing (source RNE)
+                return NotImplemented
+            raise DomainError(f"no cc1128 adapter for staged {t}")
+        if execution != "host":
+            return NotImplemented
+        x = args[0] if args else None
+        if t in SOFTMAX:
+            if t == "aten._softmax.default" and len(args) > 2 and args[2] is not False:
+                raise DomainError("half_to_float softmax is not qualified")
+            dt = x.dtype
+            if t == "aten.softmax.int":
+                req = args[2] if len(args) > 2 else kwargs.get("dtype")
+                if req is not None:
+                    dt = tdtype(req)
+            return H.pack(HM.softmax_f32(x, args[1]), dt)
+        if t == "aten.silu.default":
+            self.dev.require(torch.isfinite(x.float()), "source SiLU is qualified for finite inputs")
+            return H.pack(HM.silu_f32(x), x.dtype)
+        if t == "aten.gelu.default":
+            approx = args[1] if len(args) > 1 else kwargs.get("approximate", "none")
+            return H.pack(HM.gelu_f32(x, approx), x.dtype)
+        if t in ("aten.layer_norm.default", "aten.native_layer_norm.default"):
+            if x.dtype != torch.bfloat16 or t != "aten.layer_norm.default":
+                raise DomainError("host layer_norm port covers the BF16 source form only")
+            shape = list(args[1])
+            w = args[2] if len(args) > 2 else kwargs.get("weight")
+            b = args[3] if len(args) > 3 else kwargs.get("bias")
+            eps = args[4] if len(args) > 4 else kwargs.get("eps", 1e-5)
+            if list(x.shape[x.dim() - len(shape):]) != shape:
+                raise DomainError("normalization shape must match trailing source dimensions")
+            return H.pack(HM.layer_norm_bf16(x, len(shape), w, b, eps), torch.bfloat16)
+        if t == "aten.mean.dim":
+            keep = args[2] if len(args) > 2 else kwargs.get("keepdim", False)
+            if x.dtype != torch.float32 or kwargs.get("dtype") is not None:
+                raise DomainError("the torch f32 sum order is qualified for an f32 operand")
+            self.dev.require(torch.isfinite(x), "the torch f32 sum order is qualified for finite inputs")
+            return HM.mean_torch_order(x, args[1], keep)
+        if t == "aten.rsqrt.default" and x.dtype == torch.float32:
+            self.dev.require(torch.isfinite(x) & (x >= 0), "source f32 rsqrt is qualified for finite nonnegative inputs")
+            return HM.rsqrt_f32(x)
+        return NotImplemented
 
     def atlas(self, t, args, kwargs, routes, execution):
         d = self.dev
@@ -481,6 +542,11 @@ class Executor:
                         env.pop(k, None)
             done.append(node["id"])
         return out, env
+
+
+def node_is_functionalized_add_(route):
+    return route.get("target") == "aten.add_.Tensor" and [x[0] for x in route.get("stage_routes") or []] == [
+        "source_exact_float_device", "source_float_arithmetic", "source_exact_float_device"]
 
 
 LAYOUT_TARGETS = {"aten.unsqueeze.default", "aten.transpose.int", "aten.permute.default", "aten.reshape.default",
