@@ -25,7 +25,7 @@ checked byte for byte against atlascc's own `reference_eval`.
 
 | route (atlascc plan) | executor |
 |---|---|
-| `already_quantized` (qlinear, qk, pv) | IPT kernel (CUDA or Triton), K32 ascending, BF16-seeded continuation, M/N/K zero padded; then `(readout * 2^lhs) * 2^rhs` as two `vmul`s; f32 outputs widened exactly. Exponents outside [-50, 47] refuse (atlascc takes a scalar fallback or refuses). |
+| `already_quantized` (qlinear, qk, pv) | IPT kernel (CUDA or Triton), K32 ascending, BF16-seeded continuation, M/N/K zero padded; then `readout * BF16(2^(lhs + rhs))` as one `vmul`, `reference_eval`'s `readout_bf16` for every exponent (atlascc's two-vmul fast path for factors in [-50, 47] gives the same words on every readout the IPT produces; outside it atlascc takes a scalar path, which `reference_eval` models the same way); f32 outputs widened exactly. |
 | `activation_quantize_device`, `static_quantize`, `dynamic_quantize` | one implementation: BF16 words (F32 rounded RNE), static or group-amax exponent (`ref`/`nc`), refused outside +-127, FP8Pack with byte `exp + 127` (Chloe's encoder) |
 | `pointwise` (bf16 mul) | `vmul`, operand codes 0 or [0x2000, 0x5f00], finite normal result |
 | `pointwise_math` rsqrt / silu | `vrecip(vsqrt(x))`; `vmul(x, vrecip(vadd(1, vexp(-x))))`, inputs narrowed RNE, results widened |
@@ -233,10 +233,9 @@ peak GPU memory 1.06 GB.
 
 Notes on scope:
 
-* **Guards the executor adds.** Besides `reference_eval`'s guards, the executor refuses exponents outside [-50, 47]
-  at exponent restoration (atlascc's direct-route range, `exponent_restoration.py:17-19`; `reference_eval` does not
-  check it; never triggered here). The GELU input domain is my reading of `gelu.py:43-52`, mirrored in the
-  reference adapter.
+* **Guards the executor adds.** None at exponent restoration any more: outside [-50, 47] the executor computes
+  `reference_eval`'s single multiply instead of refusing (`Device.restore`, `tests/test_numerics_edge.py`). The GELU
+  input domain is my reading of `gelu.py:43-52`, mirrored in the reference adapter.
 * **The guarded floor.** In diagnostic mode the floor `vmaximum(s, 1)` is also applied to the unmasked vision
   softmaxes. It is a no-op on nonempty rows (they hold an exp(0) = 1 lane, and chopped adds of nonnegative partials
   never drop below it). Measured: the diagnostic dump equals the strict reference on all 150 nodes before n697,
