@@ -269,6 +269,15 @@ corresponding hardware lane box:
 
 ---
 
+## GPU ports of the matrix units
+
+`funct_models_ipt/ipt_torch` and `ipt_triton` (inner product trees) and `func_models_sa/systolic_torch` and
+`systolic_triton` (systolic array) run the matrix models on a CUDA GPU, bit-exact against `ipt_numba` / `ipt_c` and
+`systolic_c`. Registered as `ipt_torch`, `ipt_triton`, `systolic_torch`, `systolic_triton`. Tests, benchmarks and an
+FX-bundle runner: `experiments/gpu_port/matrix/README.md`.
+
+---
+
 ## Attention layer coverage
 
 SmolVLA has three distinct attention implementations that each require a
