@@ -19,6 +19,7 @@ checked byte for byte against atlascc's own `reference_eval`.
 | `tests/test_ipt_variants.py` | IPT variants vs npu-model 47b8599 / b97b2f5 and `reference_eval`'s MXU1 chain |
 | `tests/test_numerics_edge.py` | edge cases vs npu-model b97b2f5 / `reference_eval`, both backends + torch port: IPT underflow (every seed, every variant), row sum of +-inf, FP8Pack at every E8M0 byte, exponent restoration over the full exponent range |
 | `tests/traps.py` | negative controls: near-miss implementations and how many words they change |
+| `tests/run_suite.sh` (`suite.py`) | atlascc-20261128 (`--program cc1128`): every exactness gate, negative controls, CUDA graph == eager, determinism, speed and kernel profile in one command, REPORT.md per run (steps in `suite.py`'s docstring) |
 | `dump_all.py` + `refeval/check_all.py` | sharded per-node check: every node evaluated by `reference_eval.evaluate` on a one-node graph fed the executor's values (same decisions, splits and relaxations as `run_ref`), in parallel processes. All nodes matching implies the sequential run matches (induction over source order); minutes instead of hours for a prefix |
 | `dump_nodes.py` + `refeval/check_nodes.py` | the same for chosen nodes |
 
@@ -229,8 +230,13 @@ Every other node goes through stock `reference_eval` handlers.
 The strict denoise rungs use the step capture's own inputs: atlas-torchao's fixture, whose K / V came from torch,
 not from a chip prefix.
 
-Per chunk on the RTX PRO 6000 (shared): eager 3.6 s, CUDA graphs 1.38 s (prefix about 0.7 s of IPT kernel time);
-peak GPU memory 1.06 GB.
+Per chunk on the RTX PRO 6000 (shared), 3e52f0fd program: eager 3.6 s, CUDA graphs 1.38 s (prefix about 0.7 s of IPT
+kernel time); peak GPU memory 1.06 GB.
+
+atlascc-20261128 program (`--program cc1128`, `tests/run_suite.sh`, run 2026-11-29 on a contended GPU): chunk eager
+6.8 s, CUDA graphs 2.97 s (prefix 2.16 s, denoise step 0.080 s); peak 1.05 GB eager. Per chunk under graphs the IPT
+kernel is 1.33 s of 2.71 s kernel time; the host binary32 composites (layer_norm's Welford loop above all: 364k
+elementwise launches in the prefix) are most of the rest. Report: /scratch/lorenhung/demo-out/exactness-suite/REPORT.md.
 
 Notes on scope:
 
