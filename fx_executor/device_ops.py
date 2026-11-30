@@ -315,12 +315,14 @@ class Device:
 
     @staticmethod
     def _scale_exp(mx: torch.Tensor, rule: str):
-        """device._scale_exp: frexp exponent - 9 (floor(log2 amax) - 8), +1 under "nc" when amax > 448 * 2^s."""
-        _, e = torch.frexp(mx)
+        """device._scale_exp: frexp exponent - 9 (floor(log2 amax) - 8), +1 under "nc" when amax > 448 * 2^s.
+        With amax = f * 2^e (frexp, f in [0.5, 1); exact) and s = e - 9, 448 * 2^s = 0.875 * 2^e, so the nc test is
+        f > 0.875 exactly (amax = 0: f = 0, no bump, as 0 > 448). torch.ldexp on a CUDA float64 tensor is not exact
+        on this GPU (448 * 2^-4 = 27.999999999999996), which bumped 1.75 * 2^k maxima (tests/test_quantize_scale.py)."""
+        f, e = torch.frexp(mx)
         scale = torch.where(mx == 0, torch.zeros_like(e), e - 9).to(torch.int32)
         if rule == "nc":
-            limit = torch.ldexp(torch.full_like(mx, 448.0, dtype=torch.float64), scale.to(torch.float64))
-            scale = scale + (mx.double() > limit).to(torch.int32)
+            scale = scale + (f > 0.875).to(torch.int32)
         return scale
 
     def _group_exp(self, mag, rows, rule, flat):
