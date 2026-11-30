@@ -335,7 +335,7 @@ def run_unit(ui):
         # rules: the same as the full graph's (audit), node by node
         if G.get("audit_routes") is not None:
             for m in members:
-                if m in setup.routes and setup.routes[m] != G["audit_routes"].get(m):
+                if m in setup.routes and not same_rules(setup.routes[m], G["audit_routes"].get(m)):
                     row["problems"].append(f"rules of {m} differ from the full-graph audit: {setup.routes[m]} "
                                            f"vs {G['audit_routes'].get(m)}")
         row["routes"] = dict(setup.routes)
@@ -393,6 +393,17 @@ def run_unit(ui):
         row["pid"] = os.getpid()
 
 
+def same_rules(mine, full):
+    """A unit's recorded rules vs the full graph's. A free run recorded by an earlier run_ref_cc (frame 030's) has
+    'split' (always None) in place of 'stages'/'stage_routes'; the fields both recorders have must be equal."""
+    if full is None:
+        return False
+    keys = set(mine) & set(full)
+    if not {"target", "execution", "selected_routes", "softmax", "input_free"} <= keys and "error" not in keys:
+        return False
+    return all(mine[k] == full[k] for k in keys)
+
+
 def worker_finish(_):
     G["setup"].decisions.verify()
     return os.getpid()
@@ -433,7 +444,9 @@ def normalize_route(r):
         return None
     if "error" in r:
         return {"error": r["error"]}
-    return {k: r.get(k) for k in ("execution", "selected_routes", "softmax", "stage_routes")}
+    # the provisional prefix routes record a staged node's 'stages' as its stage-graph keys, without stage_routes
+    return {k: r.get(k) for k in ("execution", "selected_routes", "softmax", "stage_routes")
+            if k != "stage_routes" or isinstance(r.get("stages"), bool)}
 
 
 def cmd_check(a):
@@ -453,14 +466,29 @@ def cmd_check(a):
     if a.ref:
         G["ref_dir"] = a.ref
         G["ref_index"] = json.loads((a.ref / "index.json").read_text())
-    a.out.mkdir(parents=True, exist_ok=False)
+    if not a.resummarize:
+        a.out.mkdir(parents=True, exist_ok=False)
     import multiprocessing as mp
     ctx = mp.get_context("fork")
     order = sorted(range(len(units)), key=lambda i: unit_cost(graph, units[i])[:2], reverse=True)
     if a.only_units:
         order = order[:a.only_units]
     rows = []
+    if a.resummarize:
+        return resummarize(a, setup, graph, units, dump_index, t0, hashes)
     log = (a.out / "units.jsonl").open("w")
+    if a.resume:
+        # rows an interrupted run of the same graph finished (same unit index and first node), kept as they are
+        for line in (a.resume / "units.jsonl").open():
+            r = json.loads(line)
+            if r["unit"] < len(units) and r["first"] == units[r["unit"]][0] and r["size"] == len(units[r["unit"]]) \
+                    and not any(p.startswith("CRASH") for p in r["problems"]) and r["unit"] in order:
+                r["resumed_from"] = str(a.resume)
+                rows.append(r)
+                order.remove(r["unit"])
+                log.write(json.dumps(r) + "\n")
+        log.flush()
+        print(f"resumed {len(rows)} units from {a.resume}", flush=True)
     print(f"{len(units)} units, {len(order)} to run, {sum(heavy)} heavy (cap {a.heavy_cap}), "
           f"{a.workers} workers; setup {time.time() - t0:.1f}s", flush=True)
     t1 = time.time()
@@ -493,6 +521,28 @@ def cmd_check(a):
     log.close()
     wall = time.time() - t1
     setup.decisions.verify()
+    return summarize(a, setup, graph, units, rows, dump_index, wall, t0, hashes, verified, "summary.json")
+
+
+def resummarize(a, setup, graph, units, dump_index, t0, hashes):
+    """Re-account an earlier run's units.jsonl, with the rules comparison of same_rules (an earlier version
+    compared the recorded rules dicts verbatim, which a free run recorded by an earlier run_ref_cc fails on its
+    field names alone). Every other check is recomputed from the recorded rows."""
+    rows = [json.loads(line) for line in (a.out / "units.jsonl").open()]
+    prior = json.loads((a.out / "summary.json").read_text()) if (a.out / "summary.json").is_file() else {}
+    for r in rows:
+        r["problems"] = [p for p in r["problems"] if not p.startswith("rules of ")]
+        if G.get("audit_routes") is not None:
+            for m, v in r.get("routes", {}).items():
+                if not same_rules(v, G["audit_routes"].get(m)):
+                    r["problems"].append(f"rules of {m} differ from the full-graph audit: {v} vs "
+                                         f"{G['audit_routes'].get(m)}")
+    return summarize(a, setup, graph, units, rows, dump_index, prior.get("wall_seconds"), t0, hashes,
+                     set(range(prior.get("worker_processes_verified_decisions", 0))), "summary-resummarized.json")
+
+
+def summarize(a, setup, graph, units, rows, dump_index, wall, t0, hashes, verified, name):
+    dump = G["dump"]
 
     # ---- global accounting
     calls = [n for n in setup.nodes if n["op"] == "call_function"]
@@ -516,7 +566,9 @@ def cmd_check(a):
     if a.exec_routes:
         ex_routes = json.loads(a.exec_routes.read_text())
         for k, v in recorded.items():
-            if normalize_route(v) != normalize_route(ex_routes.get(k)):
+            mine, theirs = normalize_route(v), normalize_route(ex_routes.get(k))
+            if theirs is None or any(mine.get(f) != theirs.get(f) for f in set(mine) & set(theirs)) \
+                    or not {"execution", "selected_routes"} <= set(mine) & set(theirs) and "error" not in mine:
                 route_diff.append({"node": k, "reference": v, "executor": ex_routes.get(k)})
     audit_missing = []
     if G.get("audit_routes") is not None:
@@ -601,7 +653,8 @@ def cmd_check(a):
         ok = ok and not fr["mismatched_words"] and fr["call_entries_compared"] == fr["call_entries"] \
             and not fr["placeholder_mismatches"] and (fr["expected_vs_executor_outputs"] or {}).get("mismatched_words", 0) == 0
     out["ok"] = bool(ok)
-    (a.out / "summary.json").write_text(json.dumps(out, indent=1))
+    out["resummarized"] = name != "summary.json"
+    (a.out / name).write_text(json.dumps(out, indent=1))
     print(json.dumps({k: v for k, v in out.items() if k not in ("per_target_seconds", "slowest_nodes",
                                                                  "implementation_sha256", "inputs")}, indent=1))
     return 0 if ok else 1
@@ -629,6 +682,9 @@ def main():
             p.add_argument("--only-units", type=int, help="the K most expensive units only (profiling)")
             p.add_argument("--neg-flip", help="NEGATIVE CONTROL: flip one bit of this node's executor value")
             p.add_argument("--neg-drop", help="NEGATIVE CONTROL: drop this node's executor value")
+            p.add_argument("--resume", type=Path, help="keep the finished units of an interrupted run's OUT dir")
+            p.add_argument("--resummarize", action="store_true",
+                           help="re-account OUT/units.jsonl of an earlier run (writes summary-resummarized.json)")
     a = ap.parse_args()
     if a.cmd == "audit":
         cmd_audit(a)
