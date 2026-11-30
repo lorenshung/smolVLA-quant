@@ -3,7 +3,7 @@
     PYTHONPATH=. python -m pytest -q funct_models_vector/torch_port/test_vec_port.py
 
 The full sweep (about 203M cases) is experiments/gpu_port/vector/vector_bitexact.py.
-The Triton cases run only when CUDA is available.
+The Triton and CUDA-kernel ("cudak") cases run only when CUDA is available.
 """
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ def _impls():
     out = [("torch", d) for d in DEVICES]
     if torch.cuda.is_available():
         out.append(("triton", "cuda"))
+        out.append(("cudak", "cuda"))      # the CUDA C++ kernels (vec_cuda)
     return out
 
 
@@ -50,6 +51,9 @@ def lanes(kind):
     if kind == "triton":
         from funct_models_vector.torch_port.vec_triton import TritonLanes
         return TritonLanes()
+    if kind == "cudak":
+        from funct_models_vector.torch_port.vec_cuda import CudaLanes
+        return CudaLanes()
     return vt.TorchLanes()
 
 
@@ -137,6 +141,8 @@ def test_vli(model, op):
 def test_adapter_matches_vector_rtl_functions(kind, dev, dtype):
     if kind == "triton":
         from funct_models_vector.torch_port.vec_triton import TritonVectorRTLFunctions as A
+    elif kind == "cudak":
+        from funct_models_vector.torch_port.vec_cuda import CudaVectorRTLFunctions as A
     else:
         A = vt.TorchVectorRTLFunctions
     ref, port = VectorRTLFunctions(16), A(16)
