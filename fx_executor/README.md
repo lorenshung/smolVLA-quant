@@ -17,6 +17,7 @@ checked byte for byte against atlascc's own `reference_eval`.
 | `host_ops.py` | RV64 host C arithmetic as eager torch: IEEE f32 RNE, BF16 adds exact, no CPU-scalar shortcuts |
 | `verify.py` | byte comparison against a `run_ref` dump: `isolated` (teacher-forced per node) or `run` (free-running) |
 | `tests/test_ipt_variants.py` | IPT variants vs npu-model 47b8599 / b97b2f5 and `reference_eval`'s MXU1 chain |
+| `tests/test_numerics_edge.py` | edge cases vs npu-model b97b2f5 / `reference_eval`, both backends + torch port: IPT underflow (every seed, every variant), row sum of +-inf, FP8Pack at every E8M0 byte, exponent restoration over the full exponent range |
 | `tests/traps.py` | negative controls: near-miss implementations and how many words they change |
 | `dump_all.py` + `refeval/check_all.py` | sharded per-node check: every node evaluated by `reference_eval.evaluate` on a one-node graph fed the executor's values (same decisions, splits and relaxations as `run_ref`), in parallel processes. All nodes matching implies the sequential run matches (induction over source order); minutes instead of hours for a prefix |
 | `dump_nodes.py` + `refeval/check_nodes.py` | the same for chosen nodes |
