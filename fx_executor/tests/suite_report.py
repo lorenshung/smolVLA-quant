@@ -118,8 +118,20 @@ def write_report(run: Path, gates):
           "and wall time with a synchronize after every node (node_class_sync; the per-node sync adds overhead, so it "
           "shows where eager time goes, not the eager total).\n")
         for ph in ek:
-            bc = ek[ph]["by_class"]
+            bc = dict(ek[ph]["by_class"])
             sc = sync.get(ph, {}).get("classes", {})
+            dev = ek[ph]["device"]
+            # kernels not tied to a node range (Triton launches through the driver API): device total - attributed
+            un = {}
+            for f, v in dev["families"].items():
+                a = sum(c["families"].get(f, {}).get("kernel_us", 0) for c in bc.values())
+                n = sum(c["families"].get(f, {}).get("launches", 0) for c in bc.values())
+                if v["kernel_us"] - a > 1 or v["launches"] - n > 0:
+                    un[f] = {"kernel_us": v["kernel_us"] - a, "launches": v["launches"] - n}
+            if un:
+                bc["unattributed"] = {"kernel_us": sum(v["kernel_us"] for v in un.values()),
+                                      "launches": sum(v["launches"] for v in un.values()),
+                                      "families": dict(sorted(un.items(), key=lambda kv: -kv[1]["kernel_us"]))}
             tot = sum(v["kernel_us"] for v in bc.values())
             w(f"**{ph}** (eager kernel time {tot / 1e3:.1f} ms in {sum(v['launches'] for v in bc.values()):,} launches; "
               f"synced eager wall {sync.get(ph, {}).get('total_seconds', 0):.2f} s)\n")
@@ -129,9 +141,13 @@ def write_report(run: Path, gates):
                 v = bc.get(cls, {"kernel_us": 0, "launches": 0, "families": {}})
                 s = sc.get(cls, {})
                 top = "; ".join(f"{f} {x['kernel_us'] / 1e3:.1f} ms" for f, x in list(v["families"].items())[:3])
-                w(f"| {prof['classes'].get(cls, cls)} | {_i(s.get('nodes'))} | {v['kernel_us'] / 1e3:.1f} | "
+                label = ("Triton kernels not tied to a node range (IPT -> IPT matmul, _ew -> restore vmuls / VPU, "
+                         "pack -> quantize)" if cls == "unattributed" else prof["classes"].get(cls) or
+                         (prof["classes"].get("host_f32_composite", "host binary32 composite") + ": " + cls.split(":")[1]
+                          if cls.startswith("host_f32_composite:") else cls))
+                w(f"| {label} | {_i(s.get('nodes'))} | {v['kernel_us'] / 1e3:.1f} | "
                   f"{(v['kernel_us'] / tot * 100 if tot else 0):.1f}% | {v['launches']:,} | {_s(s.get('seconds'), 2)} | "
-                  f"{(s.get('share', 0) * 100):.1f}% | {top} |")
+                  f"{(f'{s['share'] * 100:.1f}%' if 'share' in s else '')} | {top} |")
             w("")
         if bench and gk:
             t = bench["timings"]
@@ -140,6 +156,15 @@ def write_report(run: Path, gates):
             chunk_ipt = ipt.get("prefix", 0) + 10 * ipt.get("denoise_step", 0)
             chunk_k = ktot.get("prefix", 0) + 10 * ktot.get("denoise_step", 0)
             chunk_g = t["chunk_graph"]["median"]
+            w("### Where the time goes\n")
+            w("| phase | eager s | graph s | eager - graph (Python dispatch + launch overhead) | graph kernel time: IPT | "
+              "graph kernel time: other kernels | graph gaps (wall - kernel time) |")
+            w("|---|---:|---:|---:|---:|---:|---:|")
+            for ph in ("prefix", "denoise_step"):
+                e, g = t[f"{ph}_eager"]["median"], t[f"{ph}_graph"]["median"]
+                w(f"| {ph} | {e:.3f} | {g:.3f} | {e - g:.3f} | {ipt.get(ph, 0):.3f} | {ktot.get(ph, 0) - ipt.get(ph, 0):.3f} | "
+                  f"{g - ktot.get(ph, 0):.3f} |")
+            w("")
             w("### What a CUDA rewrite of the IPT kernel can buy\n")
             w(f"Per chunk under CUDA graphs: IPT kernel time {chunk_ipt * 1e3:.0f} ms (prefix {ipt.get('prefix', 0) * 1e3:.0f} "
               f"ms + 10 x denoise {ipt.get('denoise_step', 0) * 1e3:.1f} ms) of {chunk_k * 1e3:.0f} ms total kernel time; "
