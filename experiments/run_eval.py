@@ -707,6 +707,10 @@ def main() -> None:
         except ValueError:
             parser.error(f"Unknown group '{g}'. Choices: {all_group_names}")
 
+    if args.functional_model is None or args.vec_functional_model is None or not {OpScope.CONV2D, OpScope.ATTENTION} <= op_scopes:
+        print("WARNING: not fully hardware-accurate (unset parts run native). Full: --functional-model ipt_numba "
+              "--vec-functional-model vector --ops linear,conv2d,attention", file=sys.stderr)
+
     set_fp8_mode(args.fp8_mode)
 
     device = torch.device(f"cuda:{args.gpu}" if torch.cuda.is_available() else "cpu")

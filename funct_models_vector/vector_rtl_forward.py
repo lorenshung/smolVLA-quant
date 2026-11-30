@@ -70,7 +70,9 @@ def torch_float_to_bf16_bits(x: torch.Tensor) -> torch.Tensor:
     upper = (u32 >> 16) & 0xFFFF
     lsb = upper & 1
     rounded = u32 + (0x7FFF + lsb)
-    return ((rounded >> 16) & 0xFFFF).to(torch.int32)
+    bits = ((rounded >> 16) & 0xFFFF).to(torch.int32)
+    # canonical NaN: the rounding bias can carry a NaN payload into -0.0/+0.0/+inf
+    return torch.where(torch.isnan(x_f32), torch.full_like(bits, 0x7FC0), bits)
 
 
 def torch_bf16_bits_to_float(bits: torch.Tensor) -> torch.Tensor:

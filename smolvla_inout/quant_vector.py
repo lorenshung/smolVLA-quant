@@ -328,6 +328,11 @@ class VectorQuantMode(TorchDispatchMode):
             try:
                 out = self._dispatch_fm(func, effective_args, kwargs, vrf)
 
+                # In-place ops (add_, mul_) must write into their input; the Python binding drops the return value.
+                if func._schema.is_mutable and isinstance(out, torch.Tensor):
+                    args[0].copy_(out)
+                    out = args[0]
+
                 if self.tracker is not None or self.io_store is not None:
                     y_ref_t = None
                     if self.clean_input_store is not None:

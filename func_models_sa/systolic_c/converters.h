@@ -260,6 +260,10 @@ static inline uint16_t aligned_int_to_bf16(int32_t int_in,
 
 static inline uint8_t bf16_scale_to_e4m3(uint16_t bf16_bits, int scale_exp)
 {
+    /* the RTL clamps the E8M0 shift (byte - 127) to [-128, 127] */
+    if (scale_exp > 127) scale_exp = 127;
+    if (scale_exp < -128) scale_exp = -128;
+
     bf16_bits &= 0xFFFF;
 
     int sign = (bf16_bits >> 15) & 1;
@@ -301,18 +305,18 @@ static inline uint8_t bf16_scale_to_e4m3(uint16_t bf16_bits, int scale_exp)
 
 /* ---------------------------------------------------------------------------
  * output_conv_stage
- *   Final output conversion: sanitize BF16 then either keep as BF16 or
- *   convert to E4M3.
+ *   Final output conversion: keep the accumulator as BF16 or convert it to E4M3.
+ *   The SA stores and pops the RAW accumulator (SystolicArraySequencer.scala:617-620): no sanitize here
+ *   (the inner product trees sanitize inside the accumulation tree).
  * ------------------------------------------------------------------------- */
 
 static inline uint32_t output_conv_stage(uint16_t bf16_bits,
                                          OutputFmtSel out_fmt_sel,
                                          int scale_exp)
 {
-    uint16_t sanitized = sanitize_bf16(bf16_bits);
     if (out_fmt_sel == OutputFmtSel_OutBF16)
-        return (uint32_t)sanitized;
-    return (uint32_t)(bf16_scale_to_e4m3(sanitized, scale_exp) & 0xFF);
+        return (uint32_t)bf16_bits;
+    return (uint32_t)(bf16_scale_to_e4m3(bf16_bits, scale_exp) & 0xFF);
 }
 
 #endif /* CONVERTERS_H */

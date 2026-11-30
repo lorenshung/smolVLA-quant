@@ -206,6 +206,7 @@ class SARTLLinearFunction:
             )
             self._w_cache_key = w_key
             self._b_cache_key = b_key
+            self._w_ref, self._b_ref = w_q, b_q  # keep alive: the key holds only data_ptr, which can be reused
 
         return self._w_np, self._b_np
 

@@ -88,8 +88,8 @@ static inline int IPT_anchorHeadroom(const InnerProductTreeParams *p) {
 static inline int IPT_intWidth(const InnerProductTreeParams *p) {
     if (p->accumIntWidth > 0)
         return p->accumIntWidth;
-    /* E4M3ProdFmt.sigWidth = 8, anchorHeadroom, + 15 */
-    return _E4M3_PROD_SIG_WIDTH + IPT_anchorHeadroom(p) + 15;
+    /* E4M3ProdFmt.sigWidth = 8, anchorHeadroom, + 17 */
+    return _E4M3_PROD_SIG_WIDTH + IPT_anchorHeadroom(p) + 17;
 }
 
 static inline int IPT_expWorkWidth(void) {

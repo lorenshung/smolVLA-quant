@@ -90,6 +90,13 @@ _VLI_TWO_BANK_OPS = {"vliAll", "vliRow"}
 _VLI_SINGLE_BANK_OPS = {"vliCol", "vliOne"}
 
 
+def _rsum_node_add(a_bits: int, b_bits: int) -> int:
+    """rsum tree node (AddRawFN1, VPUAddRawAddSub.scala:96-101): +inf + -inf is -inf (sign OR), not NaN."""
+    if (a_bits & 0x7FFFFFFF) == 0x7F800000 == (b_bits & 0x7FFFFFFF) and (a_bits ^ b_bits) & 0x80000000:
+        return 0xFF800000
+    return fp.fp32_bits_add(a_bits, b_bits)
+
+
 class VectorEngineModel:
     """Functional dispatcher used by `gen_vectors.py`. Stateless from the
     caller's perspective — every `execute()` call resets nothing and shares
@@ -323,7 +330,7 @@ class VectorEngineModel:
             current = [fp.fp32_bits_from_bf16(lane) for lane in lo + hi]
             while len(current) > 1:
                 current = [
-                    fp.fp32_bits_add(current[i], current[i + 1])
+                    _rsum_node_add(current[i], current[i + 1])
                     for i in range(0, len(current), 2)
                 ]
             scalar = fp.f32_to_bf16_bits_rne(fp.u32_to_float(current[0]))

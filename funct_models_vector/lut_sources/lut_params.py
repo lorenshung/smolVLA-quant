@@ -279,14 +279,15 @@ def bf16_to_qmn_times_two_over_pi(
         shifted_unsigned = (mant << shift) & ((1 << (qmn_m + qmn_n + 8)) - 1)
     else:
         shifted_unsigned = mant >> (-shift)
-    shifted_signed = shifted_unsigned  # always non-negative (mant >= 0)
+    sw = qmn_m + qmn_n + 8  # SinCos.scala:61,72: read as signed (asSInt) and negated at that width (wraps)
+    shifted_signed = shifted_unsigned - (1 << sw) if (shifted_unsigned >> (sw - 1)) & 1 else shifted_unsigned
 
     if is_zero or is_sub or is_nan:
         qmn_val = 0
     elif is_inf:
         qmn_val = min_val if sign else max_val
     else:
-        signed_val = -shifted_signed if sign else shifted_signed
+        signed_val = ((-shifted_signed if sign else shifted_signed) + (1 << (sw - 1))) % (1 << sw) - (1 << (sw - 1))
         if signed_val > max_val:
             qmn_val = max_val
         elif signed_val < min_val:

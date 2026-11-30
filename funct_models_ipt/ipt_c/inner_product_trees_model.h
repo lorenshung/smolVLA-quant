@@ -174,6 +174,13 @@ static inline uint32_t aat_compute_lane(
     /* --- Addend exponent --- */
     int addend_exp = sentinel;
 
+    /* e4m3ToBf16 flushes zero/subnormal bias codes and the NaN code (exp 15, mant 7) to zero */
+    if (addend_sel == AddendSel_UseBias) {
+        int be = (bias >> 3) & 0xF;
+        if (be == 0 || (be == 0xF && (bias & 7) == 7))
+            bias = 0;
+    }
+
     if (addend_sel == AddendSel_UseBias) {
         int bef = (bias >> t->bias_mant_bits) & t->bias_exp_mask;
         int bz  = (bias >> t->bias_mant_bits) & t->bias_zero_mask;
@@ -193,8 +200,8 @@ static inline uint32_t aat_compute_lane(
     /* --- Accumulate products --- */
     int32_t prod_sum = 0;
     for (int i = 0; i < vec_len; i++)
-        prod_sum = wrap_signed(prod_sum +
-                   e4m3_prod_to_aligned_int(prod_s0[i], anchor, int_width),
+        prod_sum = wrap_signed((int32_t)((uint32_t)prod_sum +
+                   (uint32_t)e4m3_prod_to_aligned_int(prod_s0[i], anchor, int_width)),
                    int_width);
 
     if (prod_s0 != prod_stack) free(prod_s0);
@@ -207,7 +214,8 @@ static inline uint32_t aat_compute_lane(
         addend_int = ieee_to_aligned_int(psum, IPT_psumFmt(), anchor, int_width);
 
     /* --- Final sum → BF16 → output format --- */
-    int32_t  total     = wrap_signed(prod_sum + addend_int, int_width);
+    int32_t  total     = wrap_signed((int32_t)((uint32_t)prod_sum + (uint32_t)addend_int),
+                                     int_width);
     uint16_t bf16_res  = aligned_int_to_bf16(total, anchor, int_width);
     return output_conv_stage(bf16_res, out_fmt_sel, scale_exp);
 }

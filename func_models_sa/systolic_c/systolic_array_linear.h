@@ -197,7 +197,8 @@ static inline void sa_linear_call(
                 cr.addend_sel = addend_sel;
                 cr.weight_buf_read_sel = false; /* always buf 0 */
                 cr.scale_exp = scale_exp;
-                cr.out_fmt_sel = out_fmt_sel;
+                /* BF16 accumulator across K tiles; E4M3 once, at the pop */
+                cr.out_fmt_sel = (k_tile == num_k_tiles - 1) ? out_fmt_sel : OutputFmtSel_OutBF16;
 
                 sa_compute_now(dut, &cr, tile_out);
 

@@ -190,7 +190,8 @@ static inline void ipt_linear_call(
                 cr.scaleExp     = sexp_buf;
                 cr.scaleExp_len = num_lanes;
                 cr.addendSel    = addend_sel;
-                cr.outFmtSel    = out_fmt_sel;
+                /* BF16 accumulator across K tiles; E4M3 once, at the pop */
+                cr.outFmtSel    = (k_tile == num_k_tiles - 1) ? out_fmt_sel : OutputFmtSel_OutBF16;
 
                 bool ok = ipt_compute_now(dut, &cr, lane_out);
                 assert(ok);

@@ -218,9 +218,9 @@ static inline int32_t e4m3_prod_to_aligned_int(uint16_t prod_bits,
        Python's arbitrary-precision integers.                               */
     uint64_t shifted;
     if (rshift < 0)
-        shifted = sig_wide << (-rshift);
+        shifted = (-rshift >= 64) ? 0 : sig_wide << (-rshift);
     else
-        shifted = sig_wide >> rshift;
+        shifted = (rshift >= 64) ? 0 : sig_wide >> rshift;
 
     /* Mask to int_width bits (same as Python's  & ((1 << int_width) - 1)  */
     uint64_t mask64 = (int_width < 64) ? (((uint64_t)1 << int_width) - 1u)
@@ -248,9 +248,39 @@ static inline uint16_t aligned_int_to_bf16(int32_t int_in,
     int_in = wrap_signed(int_in, int_width);
     if (int_in == 0)
         return 0;
-    /* ldexpf: int_in * 2^(anchor_exp - (int_width-1)) */
-    float f = ldexpf((float)int_in, anchor_exp - (int_width - 1));
-    return f32_to_bf16_bits_rne(f);
+
+    /* One RNE rounding from the integer (INToRecFN); going through float32 rounded twice. */
+    int sign = int_in < 0;
+    uint32_t mag = sign ? (uint32_t)0 - (uint32_t)int_in : (uint32_t)int_in;
+    int nbits = 32 - __builtin_clz(mag);            /* mag != 0 */
+    int unb_exp = (nbits - 1) + anchor_exp - (int_width - 1);
+    uint32_t top;
+    if (nbits > 8) {
+        int shift = nbits - 8;
+        top = mag >> shift;
+        uint32_t rem  = mag & (((uint32_t)1 << shift) - 1u);
+        uint32_t half = (uint32_t)1 << (shift - 1);
+        if (rem > half || (rem == half && (top & 1u)))
+            top += 1u;
+    } else {
+        top = mag << (8 - nbits);
+    }
+    if (top >= 256u) {
+        top >>= 1;
+        unb_exp += 1;
+    }
+    int biased = unb_exp + 127;
+    if (biased >= 0xFF)
+        return sign ? 0xFF7F : 0x7F7F;
+    if (biased <= 0) {
+        /* below the normal range: +0, or -0 if the denormalised fraction is 0 (alignedIntToIEEE + fNFromRecFN + sanitize) */
+        int adj = biased + 129;
+        int e = adj > 0 ? adj : 0;
+        int sig9 = (((e >> 6) ? 1 : 0) << 7) | (int)(top & 0x7Fu);
+        int denorm = ((sig9 >> 1) >> ((1 - (e & 7)) & 7)) & 0x7F;
+        return denorm ? 0 : (uint16_t)(sign << 15);
+    }
+    return (uint16_t)((sign << 15) | (biased << 7) | (top & 0x7Fu));
 }
 
 /* ---------------------------------------------------------------------------
@@ -260,6 +290,10 @@ static inline uint16_t aligned_int_to_bf16(int32_t int_in,
 
 static inline uint8_t bf16_scale_to_e4m3(uint16_t bf16_bits, int scale_exp)
 {
+    /* the RTL clamps the E8M0 shift (byte - 127) to [-128, 127] */
+    if (scale_exp > 127) scale_exp = 127;
+    if (scale_exp < -128) scale_exp = -128;
+
     bf16_bits &= 0xFFFF;
 
     int sign = (bf16_bits >> 15) & 1;

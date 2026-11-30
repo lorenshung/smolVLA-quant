@@ -58,6 +58,8 @@ from typing import Optional, Tuple
 import numpy as np
 import torch
 
+from funct_models_ipt import e4m3_input as _e4m3_input
+
 from .fp_formats import OutputFmtSel
 
 # ---------------------------------------------------------------------------
@@ -65,42 +67,7 @@ from .fp_formats import OutputFmtSel
 # ---------------------------------------------------------------------------
 
 
-def float_to_e4m3_bytes_torch(x: torch.Tensor) -> torch.Tensor:
-    """
-    Vectorized float32 -> E4M3 byte quantization using only torch ops.
-    Matches _float_to_e4m3_byte_scalar exactly, returns uint8 tensor.
-    """
-    x = x.float()
-    sign = (x < 0).to(torch.int32)
-    absx = x.abs()
-
-    is_nan = torch.isnan(absx)
-    is_inf = torch.isinf(absx)
-    is_zero = (absx == 0.0) | is_nan
-    flush = (absx < 2.0**-6) & ~is_zero & ~is_inf
-    saturate = is_inf | (absx >= 496.0)
-
-    safe = absx.clamp(min=2.0**-6, max=495.999)
-    exp_f = torch.floor(torch.log2(safe)).to(torch.int32).clamp(-6, 8)
-    pow2 = torch.pow(2.0, exp_f.float())
-    frac = torch.round((safe / pow2 - 1.0) * 8.0).to(torch.int32)
-
-    carry = (frac >= 8).to(torch.int32)
-    frac = frac * (1 - carry)
-    exp_f = (exp_f + carry).clamp(-6, 9)
-    saturate = saturate | (exp_f > 8)
-    exp_f = exp_f.clamp(-6, 8)
-
-    exp_field = (exp_f + 7) & 0xF
-    result = (sign << 7) | (exp_field << 3) | frac.clamp(0, 7)
-
-    result = result.masked_fill(flush | is_zero, 0)
-    result = result.masked_fill(saturate & (sign == 0), 0x7E)
-    result = result.masked_fill(saturate & (sign == 1), 0xFE)
-    result = result.masked_fill(is_nan, 0)
-
-    return result.to(torch.uint8)
-
+float_to_e4m3_bytes_torch = _e4m3_input.float_to_e4m3_bytes_torch
 
 # ---------------------------------------------------------------------------
 # Numba JIT implementation
@@ -166,14 +133,12 @@ try:
 
     def float_to_e4m3_bytes_numba_serial(x: np.ndarray) -> np.ndarray:
         # Serial JIT: what @njit alone gives, without multi-core parallelism.
-        flat = np.ascontiguousarray(x.ravel(), dtype=np.float32)
-        return _float_to_e4m3_numba_kernel_serial(flat).reshape(x.shape)
+        return _e4m3_input.float_to_e4m3_bytes_np(x)
 
     def float_to_e4m3_bytes_numba(x: np.ndarray) -> np.ndarray:
         # Parallel JIT: all available CPU cores via numba.prange.
         # cache=True persists compiled bitcode to __pycache__.
-        flat = np.ascontiguousarray(x.ravel(), dtype=np.float32)
-        return _float_to_e4m3_numba_kernel_parallel(flat).reshape(x.shape)
+        return _e4m3_input.float_to_e4m3_bytes_np(x)
 
     NUMBA_AVAILABLE = True
 
@@ -215,11 +180,8 @@ static void _build_e4m3_float_lut(void)
         int exp_field = (i >> 3) & 0xF;
         int frac      = i & 0x7;
         float val;
-        if (exp_field == 0) {
-            val = (frac == 0)
-                ? 0.0f
-                : (float)frac / 8.0f * ldexpf(1.0f, 1 - 7);
-        } else if (exp_field == 0xF) {
+        /* e4m3ToBf16: zero/subnormal and the NaN code (exp 15, mant 7) flush to signed zero */
+        if (exp_field == 0 || (exp_field == 0xF && frac == 7)) {
             val = 0.0f;
         } else {
             val = (1.0f + (float)frac / 8.0f) * ldexpf(1.0f, exp_field - 7);
@@ -450,16 +412,7 @@ def float_to_e4m3_bytes_c(x: np.ndarray) -> np.ndarray:
     Quantize a contiguous float32 numpy array to E4M3 uint8 in C.
     x must be float32, C-contiguous. Returns a uint8 array of the same shape.
     """
-    lib = _get_lib()
-    flat = x.ravel()
-    n = flat.size
-    dst = np.empty(n, dtype=np.uint8)
-
-    src_ptr = flat.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-    dst_ptr = dst.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
-    lib.shim_float_to_e4m3(src_ptr, dst_ptr, ctypes.c_int(n))
-
-    return dst.reshape(x.shape)
+    return _e4m3_input.float_to_e4m3_bytes_np(x)
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +516,7 @@ class CIPTLinearRTLFunction:
             self._b_np = _quant(_tensor_to_f32_numpy(b_q)) if b_q is not None else None
             self._w_cache_key = w_key
             self._b_cache_key = b_key
+            self._w_ref, self._b_ref = w_q, b_q  # keep alive: the key holds only data_ptr, which can be reused
 
         return self._w_np, self._b_np
 

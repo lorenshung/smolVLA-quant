@@ -9,6 +9,8 @@ from .fp_formats import AddendSel, OutputFmtSel
 from .params_and_requests import InnerProductTreeParams
 from ._numba_kernels import compute_lanes_batch, MUL_LUT
 
+from funct_models_ipt.e4m3_input import float_to_e4m3_bytes_torch as float_to_e4m3_bytes
+
 log = logging.getLogger(__name__)
 
 _E4M3_FLOAT_LUT = torch.zeros(256, dtype=torch.float32)
@@ -16,7 +18,10 @@ for _i in range(256):
     _sign = (_i >> 7) & 1
     _exp = (_i >> 3) & 0xF
     _frac = _i & 0x7
-    if 0 < _exp < 0xF:
+    # e4m3ToBf16: zero/subnormal and the NaN code (exp 15, mant 7) flush to signed zero
+    if _exp == 0 or (_exp == 0xF and _frac == 7):
+        _E4M3_FLOAT_LUT[_i] = -0.0 if _sign else 0.0
+    else:
         _val = (1.0 + (_frac / 8.0)) * (2.0 ** (_exp - 7))
         _E4M3_FLOAT_LUT[_i] = -_val if _sign else _val
 
@@ -70,12 +75,6 @@ def _float_to_e4m3_byte_scalar(v: float) -> int:
         return 0
 
     return (sign << 7) | (((exp + 7) & 0xF) << 3) | (frac & 0x7)
-
-
-def float_to_e4m3_bytes(x: torch.Tensor) -> torch.Tensor:
-    flat = x.detach().float().cpu().reshape(-1).tolist()
-    out = [_float_to_e4m3_byte_scalar(v) for v in flat]
-    return torch.tensor(out, dtype=torch.uint8, device=x.device).reshape(x.shape)
 
 
 def e4m3_bytes_to_float(x: torch.Tensor) -> torch.Tensor:
@@ -198,6 +197,7 @@ class IPTLinearRTLFunction:
 
         prepared = {
             "key": key,
+            "w_ref": w_q, "b_ref": b_q,  # keep alive: the key holds only data_ptr, which can be reused
             "b_e4m3_list": b_e4m3_list,
             "prepared_weight_tiles": prepared_weight_tiles,
             "wbuf_np_tiles": wbuf_np_tiles,
@@ -287,7 +287,9 @@ class IPTLinearRTLFunction:
                     sexp_arr,
                     False,
                     addend_sel,
-                    np.int32(self.out_fmt_sel.value),
+                    # BF16 accumulator across K tiles; E4M3 once, at the pop
+                    np.int32(self.out_fmt_sel.value if k_tile == num_k_tiles - 1
+                             else OutputFmtSel.OutBF16.value),
                     MUL_LUT,
                 )
 

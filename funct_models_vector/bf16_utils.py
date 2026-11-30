@@ -140,6 +140,9 @@ def bf16_upper_half_of_fp32_bits(fp32_bits: int) -> int:
     re-rounds and will diverge from the RTL on the mantissa-boundary cases
     that an FP32 AddRecFN has already rounded once.
     """
+    # The RTL's NaN sum is always the canonical qNaN (HardFloat); Python's add keeps payload and sign.
+    if (fp32_bits & 0x7F800000) == 0x7F800000 and (fp32_bits & 0x007FFFFF):
+        return 0x7FC0
     return (fp32_bits >> 16) & 0xFFFF
 
 

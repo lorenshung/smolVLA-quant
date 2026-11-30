@@ -52,6 +52,13 @@ def _prod_to_aligned(prod_bits: np.int32, anchor: np.int32) -> np.int64:
 
 
 @njit(cache=True, inline="always")
+def _flush_bias(b: np.int32) -> np.int32:
+    """e4m3ToBf16 flushes zero/subnormal bias codes and the NaN code (exp 15, mant 7) to zero."""
+    e = (b >> np.int32(3)) & np.int32(0xF)
+    return np.int32(0) if (e == np.int32(0) or (e == np.int32(0xF) and (b & np.int32(7)) == np.int32(7))) else b
+
+
+@njit(cache=True, inline="always")
 def _bias_to_aligned(bias_bits: np.int32, anchor: np.int32) -> np.int64:
     """ieee_to_aligned_int for E4M3 bias (mant=3, ieeeBias=7), int_width=32.
 
@@ -106,6 +113,15 @@ def _psum_to_aligned(psum_bits: np.int32, anchor: np.int32) -> np.int64:
 
 
 @njit(cache=True, inline="always")
+def _underflow_tail(sign: np.int32, mant: np.int32, biased: np.int32) -> np.int32:
+    """Below the normal range (alignedIntToIEEE + fNFromRecFN + sanitize): +0, or -0 if the denormalised fraction is 0."""
+    e = max(biased + np.int32(129), np.int32(0))
+    sig9 = ((np.int32(1) if e >> np.int32(6) else np.int32(0)) << np.int32(7)) | mant
+    d = ((sig9 >> np.int32(1)) >> ((np.int32(1) - (e & np.int32(7))) & np.int32(7))) & np.int32(0x7F)
+    return np.int32(0) if d else (sign << np.int32(15))
+
+
+@njit(cache=True, inline="always")
 def _f64_to_bf16_rne(f64_val: float) -> np.int32:
     """Convert float64 directly to BF16 with single RNE rounding.
 
@@ -148,7 +164,7 @@ def _f64_to_bf16_rne(f64_val: float) -> np.int32:
     if biased_exp >= np.int32(0xFF):
         return np.int32(0xFF7F) if sign else np.int32(0x7F7F)
     if biased_exp <= np.int32(0):
-        return np.int32(0)
+        return _underflow_tail(sign, top8 & np.int32(0x7F), biased_exp)
 
     return (sign << np.int32(15)) | (biased_exp << np.int32(7)) | (top8 & np.int32(0x7F))
 
@@ -190,6 +206,8 @@ def _rshift4_rne(x: np.int32) -> np.int32:
 
 @njit(cache=True, inline="always")
 def _bf16_to_e4m3(bf16_bits: np.int32, scale_exp: np.int32) -> np.int32:
+    # the RTL clamps the E8M0 shift (byte - 127) to [-128, 127]
+    scale_exp = min(np.int32(127), max(np.int32(-128), scale_exp))
     bf16_bits = bf16_bits & np.int32(0xFFFF)
     sign      = (bf16_bits >> np.int32(15)) & np.int32(1)
     exp_bf16  = (bf16_bits >> np.int32(7)) & np.int32(0xFF)
@@ -277,7 +295,7 @@ def compute_lanes_batch(
 
             # ── Addend exponent ──────────────────────────────────────────
             addend_exp = SENTINEL
-            b_bits = np.int32(bias[lane_idx]) & np.int32(0xFF)
+            b_bits = _flush_bias(np.int32(bias[lane_idx]) & np.int32(0xFF))
             p_bits = psum_row[lane_idx]       & np.int32(0xFFFF)
 
             if addend_sel == np.int32(1):    # UseBias

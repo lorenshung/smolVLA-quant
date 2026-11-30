@@ -55,6 +55,12 @@ class AnchorAccumulationTreeModel:
     ) -> int:
         weights = weight_buf1 if buf_read_sel else weight_buf0
 
+        # e4m3ToBf16 flushes zero/subnormal bias codes and the NaN code (exp 15, mant 7) to zero
+        if addend_sel is AddendSel.UseBias:
+            be = (bias >> 3) & 0xF
+            if be == 0 or (be == 0xF and (bias & 7) == 7):
+                bias = 0
+
         prod_s0 = []
         max_prod_exp = self.sentinel
         for a, w in zip(act, weights):

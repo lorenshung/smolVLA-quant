@@ -74,6 +74,8 @@ static inline uint16_t sa_e4m3_to_bf16(uint8_t byte)
 
     if (exp4 == 0)
         return (uint16_t)(sign << 15); /* subnormal/zero -> BF16 zero */
+    if (exp4 == 0xF && mant3 == 7)
+        return (uint16_t)(sign << 15); /* the NaN code flushes too */
 
     int bf16_exp = exp4 + 120; /* exp4 - 7 + 127 */
     int bf16_mant = (mant3 << 4) & 0x7F;
