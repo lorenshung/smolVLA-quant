@@ -47,15 +47,16 @@ class SelectionOnlyDecisions(SelectedDecisions):
         self._app, self._authenticate, self._softmax = app, None, {}
         self._artifacts, self._regions = {}, {}
         for name in ("selected-plan.json", "source-request.json", "manifest.json"):
-            self._identities[str(app / name)] = D.digest(app / name)
+            if (app / name).is_file():
+                self._identities[str(app / name)] = D.digest(app / name)
         self.record = {"schema": "selection-only (native compile refused)", "identities": dict(self._identities),
                        "plan_digest": plan.get("digest"), "applied": {}}
 from atlas_mlir_native.reference_eval.source_io import capture_inputs, capture_sources, digest, safetensor_constants
 
 
-def run(deploy: Path, out: Path, inputs_npz: Path | None, routes_only=False, selection_only=False):
+def run(deploy: Path, out: Path, inputs_npz: Path | None, routes_only=False, selection_only=False, app=None):
     capture = deploy / "capture"
-    app = deploy / "compiled" / "application"
+    app = Path(app) if app else deploy / "compiled" / "application"
     receipt = digest(capture / "capture_receipt.json")
     root, nodes, auth = capture_sources(capture, receipt_sha256=receipt)
     if selection_only:
@@ -79,7 +80,9 @@ def run(deploy: Path, out: Path, inputs_npz: Path | None, routes_only=False, sel
             raise
         routes[node["id"]] = {"target": node.get("target"), "execution": rules.get("execution"),
                               "selected_routes": rules.get("selected_routes"), "softmax": rules.get("softmax"),
-                              "split": rules.get("split") if isinstance(rules.get("split"), (str, type(None))) else str(rules.get("split")),
+                              "stages": bool(rules.get("numerical_stages")),
+                              "stage_routes": [[st.get("implementation"), st.get("placement")] for st in
+                                               (rules.get("numerical_stages") or {}).get("stages", [])] or None,
                               "input_free": bool(kw.get("input_free"))}
         return rules
 
@@ -100,10 +103,10 @@ def run(deploy: Path, out: Path, inputs_npz: Path | None, routes_only=False, sel
                 values[k] = np.array(v.raw, copy=True, order="C")
                 index[node["id"]]["keys"].append({"key": k, "dtype": v.dtype, "shape": list(v.raw.shape)})
 
-    record = {"deploy": str(deploy), "capture_receipt_sha256": receipt,
-              "application_manifest_sha256": digest(app / "manifest.json"),
+    record = {"deploy": str(deploy), "application": str(app), "capture_receipt_sha256": receipt,
+              "application_manifest_sha256": digest(app / "manifest.json") if (app / "manifest.json").is_file() else None,
               "target_rules_sha256": digest(Path(selection_only) if selection_only else deploy / "target-rules.json"),
-              "decisions": "selection-only (native compile refused)" if selection_only else "SelectedDecisions",
+              "decisions": "selection-only (selected plan, no compiled-application manifest)" if selection_only else "SelectedDecisions",
               "inputs": str(inputs_npz) if inputs_npz else "capture", "nodes": len(nodes),
               "input_sha256": {k: __import__("hashlib").sha256(v.raw.tobytes()).hexdigest() for k, v in inputs.items()}}
     t0 = time.time()
@@ -142,5 +145,6 @@ if __name__ == "__main__":
     ap.add_argument("--routes-only", action="store_true", help="evaluate without dumping values (routes + outputs)")
     ap.add_argument("--selection-only", metavar="TARGET_RULES_JSON",
                     help="decisions from a refused compile's selected plan; target rules from this file")
+    ap.add_argument("--app", type=Path, help="application directory (default DEPLOY/compiled/application)")
     a = ap.parse_args()
-    sys.exit(0 if run(a.deploy, a.out, a.inputs, a.routes_only, a.selection_only)["status"] == "EXPECTED" else 1)
+    sys.exit(0 if run(a.deploy, a.out, a.inputs, a.routes_only, a.selection_only, a.app)["status"] == "EXPECTED" else 1)
