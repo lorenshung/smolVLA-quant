@@ -114,8 +114,16 @@ uses host_math_cc's torch softmax / layer_norm; `cuda` the fused kernels.
 | whole call, CUDA graph replay | 75.9 / 60.0 ms | 86.0 / 64.6 ms | 2290 / 1082 ms |
 | whole call, eager | 241 / 185 ms | 255 / 195 ms | 3618 / 1232 ms |
 
-The exactness suite's chunk (prefix + 10 denoise steps, CUDA graphs) went from 2.97 s (run-01-full, Triton) to 1.70 s
-(demo-out/cuda-port/11-exactness-suite, CUDA default), on the same contended GPU.
+The call rows mix two changes (kernel port and fused host math). The port alone (07-speed, before the fused kernels):
+CUDA-graph denoise call 90-94 -> 79-80 ms. The exactness suite's chunk (prefix + 10 denoise steps, CUDA graphs) read
+2.97 s in run-01-full (Triton) and 1.70 s in demo-out/cuda-port/11-exactness-suite (CUDA default), but at host load
+averages of about 39 and 12, so that pair is not like for like.
+
+Kernels the phases above do not time (`bench_micro`, demo-out/cuda-port/15-extra-checks, Triton / CUDA, us):
+ew add 2^20 words 4.4 / 4.3, pairmax 4.4 / 8.3, exp table 6.3 / 8.1, rcp table 6.4 / 7.3; row rsum and rmax
+[750, 1024] 4.1 / 4.3 and 4.1 / 4.2; FP8 pack 2^20 slots 6.4 / 6.4, unpack 5.8 / 8.5; systolic array 50 x 720 x 720
+365 / 191; host softmax [15, 50, 1024] torch 11,192 / fused 726; host layer_norm [1024, 768] torch 41,679 / fused 666.
+A few small vector kernels are slower in CUDA by microseconds (one grid-stride kernel with runtime dtype switches).
 
 ## Prefix: atlascc refuses this bundle; diagnostic mode
 
