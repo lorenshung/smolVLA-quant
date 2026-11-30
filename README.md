@@ -13,6 +13,54 @@ itself introduces no error.
 
 ---
 
+## Run an atlas-torchao export on the GPU, bit-exact to Atlas
+
+`fx_executor` runs an exported model node by node on an NVIDIA GPU, computing every value exactly as the Atlas chip
+does under atlascc-20261128's compiled program. It is checked word for word against atlascc's own `reference_eval`:
+0 mismatches on SmolVLA's prefix (4.5 B words) and denoise step (209 M words).
+
+**You need:** an NVIDIA GPU; a Python env with torch (CUDA), this repo's requirements and `nvidia-cuda-nvrtc-cu12`
+(12.8+ for Blackwell); an atlascc-20261128 install (CPU only; at BWRC: `/bwrcq/scratch/reednicolas/atlascc-20261128`);
+an FX phase bundle from atlas-torchao's FP8 export, with a passing `verify_bundle.json` (for SmolVLA, atlas-ft's
+`scripts/fx_export.sh` makes the `prefix` and `denoise_step` bundles). Run everything from the repo root.
+
+```bash
+# 1. Once: clone and fetch the fpEX exp model (not tracked; sha256-checked)
+git clone --recurse-submodules git@github.com:lorenshung/smolVLA-quant.git && cd smolVLA-quant
+scripts/fetch_fpex_model.sh
+
+# 2. Compile the bundle with atlascc (CPU, clean env)
+CC=/bwrcq/scratch/reednicolas/atlascc-20261128
+env -i HOME=$HOME PATH=/usr/bin:/bin bash -c "source $CC/activate && atlascc deploy BUNDLE -o DEPLOY"
+
+# 3. Routes (atlascc's per-node placement) + a reference dump of every node (CPU)
+env -i HOME=$HOME PATH=/usr/bin:/bin bash -c "source $CC/activate && \
+  python3 -B fx_executor/refeval/run_ref_cc.py DEPLOY REF [--inputs INPUTS.npz]"
+
+# 4. Run on the GPU and compare with the reference, zero tolerance
+python -m fx_executor.verify run DEPLOY/capture REF out.json --program cc1128 [--inputs INPUTS.npz]
+```
+
+**Pass** = `mismatched_words`, `nodes_with_mismatch` and `problems` all 0 in `out.json`. The command still exits 1:
+the reference's RoPE buffer writes (`reference_entries_not_compared`: 120 per denoise step, 155 per prefix) are folded
+into one node on the GPU, and every node reading them is compared.
+
+Then use it:
+- **Closed loop in LIBERO** (the simulator calls the executor over the chip link): atlas-ft `scripts/chip_eval.sh`.
+- **One SmolVLA action chunk** (prefix, then 10 denoise steps):
+  `python -m fx_executor.run_chunk time PREFIX_CAPTURE PREFIX_ROUTES STEP_CAPTURE STEP_ROUTES HOST_INPUTS.npz out.json --cuda-graph`.
+  About 1.7 s per chunk on an RTX PRO 6000.
+
+Notes:
+- Expect hours on CPU for steps 2–3 for SmolVLA. The denoise-step deploy takes about 3 h. The reference takes
+  about 2.5 min per denoise step and about 6 h per prefix frame.
+- atlascc-20261128 refuses to compile SmolVLA's prefix for the board, but its selected plan exists. Run step 3 with
+  `--selection-only TARGET_RULES.json` (atlas-ft guide §4.3).
+- `--backend triton` (or `FX_KERNEL_BACKEND=triton`) uses the Triton kernels instead of CUDA; the words are identical.
+- Full walkthrough, troubleshooting and the recorded results: `docs/numerics-gpu.md` in
+  [ucb-ee290c/atlas-ft](https://github.com/ucb-ee290c/atlas-ft). Executor internals: `fx_executor/README.md`.
+  Every exactness gate in one command: `fx_executor/tests/run_suite.sh`.
+
 ## What it simulates
 
 ### Matrix path (linear layers + attention)
