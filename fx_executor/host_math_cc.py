@@ -18,11 +18,13 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from .bits import const
+
 F32, F64 = torch.float32, torch.float64
 
 
 def _c(v, like):
-    return torch.tensor(v, dtype=like.dtype, device=like.device)
+    return const(float(v), like.dtype, like.device)        # cached: no host-to-device copy inside a CUDA graph
 
 
 def expf_cr(x: torch.Tensor) -> torch.Tensor:
@@ -198,13 +200,13 @@ def _add_moments_vec(add, m1_add, m2_add, m0, m1, m2):
     """host.py _add_moments_vec; counts are Python ints shared by every row, moments are [R, 8] binary32."""
     n = m0 + add
     if n:
-        c = torch.tensor(float(np.float32(np.float32(add) / np.float32(n))), dtype=F32, device=m1.device)
+        c = const(float(np.float32(np.float32(add) / np.float32(n))), F32, m1.device)
     else:
         c = torch.zeros((), dtype=F32, device=m1.device)
     delta = m1_add - m1
     m2_tmp = m2 + m2_add
     c_delta = c * delta
-    m0_delta = delta * torch.tensor(float(m0), dtype=F32, device=m1.device)
+    m0_delta = delta * const(float(m0), F32, m1.device)
     return n, m1 + c_delta, fma32(m0_delta, c_delta, m2_tmp)
 
 
@@ -217,7 +219,7 @@ def _row_moments(x: torch.Tensor):
     depth = (chunks - 1).bit_length() if chunks > 1 else 0
     zero = torch.zeros((R, _LANES), dtype=F32, device=dev)
     stack = [[0, zero.clone(), zero.clone()] for _ in range(max(depth, 1))]
-    weights = [torch.tensor(float(np.float32(np.float32(1) / np.float32(j + 1))), dtype=F32, device=dev) for j in range(_CHUNK)]
+    weights = [const(float(np.float32(np.float32(1) / np.float32(j + 1))), F32, dev) for j in range(_CHUNK)]
     for i in range(chunks):
         count = min(_CHUNK, vectors - i * _CHUNK)
         halves = []
@@ -247,18 +249,18 @@ def _row_moments(x: torch.Tensor):
         v = x[:, k]
         delta = v - m1
         m0 += 1
-        m1 = m1 + delta / torch.tensor(float(m0), dtype=F32, device=dev)
+        m1 = m1 + delta / const(float(m0), F32, dev)
         m2 = m2 + delta * (v - m1)
     for lane in range(_LANES):
         add = 2 * vectors
         n = m0 + add
-        c = torch.tensor(float(np.float32(np.float32(add) / np.float32(n))) if n else 0.0, dtype=F32, device=dev)
+        c = const(float(np.float32(np.float32(add) / np.float32(n))) if n else 0.0, F32, dev)
         delta = stack[0][1][:, lane] - m1
         m1 = fma32(c, delta, m1)
         term = (delta * delta) * c
-        m2 = m2 + fma32(term, torch.tensor(float(m0), dtype=F32, device=dev), stack[0][2][:, lane])
+        m2 = m2 + fma32(term, const(float(m0), F32, dev), stack[0][2][:, lane])
         m0 = n
-    return m1, m2 / torch.tensor(float(width), dtype=F32, device=dev)
+    return m1, m2 / const(float(width), F32, dev)
 
 
 def layer_norm_bf16(x: torch.Tensor, n_trailing: int, weight=None, bias=None, eps=1e-5) -> torch.Tensor:
@@ -271,7 +273,7 @@ def layer_norm_bf16(x: torch.Tensor, n_trailing: int, weight=None, bias=None, ep
     w = weight.to(F32).reshape(-1) if weight is not None else torch.ones(W, dtype=F32, device=x.device)
     b = bias.to(F32).reshape(-1) if bias is not None else torch.zeros(W, dtype=F32, device=x.device)
     mean, variance = _row_moments(rows)
-    e = torch.tensor(float(np.float32(eps)), dtype=F32, device=x.device)
+    e = const(float(np.float32(eps)), F32, x.device)
     rstd = _c(1.0, variance) / torch.sqrt(variance + e)
     offset = (-mean) * rstd
     out = fma32(fma32(rows, rstd[:, None], offset[:, None]), w[None, :], b[None, :])
@@ -285,5 +287,5 @@ def mean_torch_order(x: torch.Tensor, dims, keepdim=False) -> torch.Tensor:
     if axes != [x.dim() - 1]:
         raise ValueError("the torch f32 sum order is qualified for the last axis")
     total = torch_f32_sum(x)
-    r = total / torch.tensor(float(x.shape[-1]), dtype=F32, device=x.device)
+    r = total / const(float(x.shape[-1]), F32, x.device)
     return r.unsqueeze(-1) if keepdim else r
