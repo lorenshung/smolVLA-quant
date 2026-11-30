@@ -4,7 +4,7 @@ boxes; tests: funct_models_vector/torch_port/test_vec_cuda.py.
 
   ew_kernel          add, sub, mul, pairmax, pairmin, and every unary op through its 65536-entry table
   row32_kernel       rsum / rmax / rmin over 32-lane rows, one warp per row (rsum: the engine's adjacent-pair FP32
-                     tree, +inf + -inf = -inf, final RNE to BF16)
+                     tree, +inf + -inf = NaN as npu_model, final RNE to BF16)
   fp8_pack_kernel    FP8Pack.pack_two_rows with the engine's E8M0 clamp
   fp8_unpack_kernel  FP8Unpack.unpack_both_rows
   pack_group_kernel  fx_executor.kernels.pack_e4m3 (FP8Pack with one shift per group of elements)

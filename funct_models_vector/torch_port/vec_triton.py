@@ -8,7 +8,7 @@ boxes (VectorEngineModel.execute):
                     65536-entry table (rcp, sqrt, exp, exp2, log, sin, cos, tanh, square,
                     cube, relu, mov)
   _row32_kernel     rsum / rmax / rmin over 32-lane rows (rsum: the engine's adjacent-pair
-                    FP32 tree, +inf + -inf = -inf, final RNE to BF16)
+                    FP32 tree, +inf + -inf = NaN as npu_model, final RNE to BF16)
   _fp8_pack_kernel  FP8Pack.pack_two_rows with the engine's E8M0 clamp
   _fp8_unpack_kernel FP8Unpack.unpack_both_rows
 
@@ -91,11 +91,10 @@ def _unkey(k):
 
 @triton.jit
 def _node(x, y):
-    """rsum tree node: FP32 add, +inf + -inf = -inf (VectorEngineModel._rsum_node_add)."""
-    ux = x.to(tl.uint32, bitcast=True)
-    uy = y.to(tl.uint32, bitcast=True)
-    opp = ((ux & 0x7FFFFFFF) == 0x7F800000) & ((uy & 0x7FFFFFFF) == 0x7F800000) & (((ux ^ uy) >> 31) != 0)
-    return tl.where(opp, float("-inf"), x + y)
+    """rsum tree node: FP32 add (+inf + -inf = NaN), as npu_model's RtlNumerics.row_sum and
+    VectorEngineModel._rsum_node_add. The RTL's tree node (AddRawFN1 in SumRedu.scala, invalidExc tied low at :123/:153; sign = OR) gives -inf for
+    +inf + -inf; npu_model's RtlNumerics.row_sum (the oracle) gives NaN, so this follows npu_model."""
+    return x + y
 
 
 @triton.jit

@@ -18,7 +18,7 @@ How each op family is ported:
     (bf16_ordered_key); with a total order on bit patterns, the tree order cannot change
     the result.
   - rsum: VectorEngineModel._exec_row_reduce: 32 lanes widened to FP32, adjacent-pair
-    tree (0,1),(2,3),... for 5 levels, +inf + -inf = -inf at a node, final FP32 -> BF16
+    tree (0,1),(2,3),... for 5 levels, +inf + -inf = NaN at a node (npu_model), final FP32 -> BF16
     RNE.
   - csum / cmax / cmin: stream_col_reduce, sequential over rows, vectorized over columns.
   - fp8pack / fp8unpack: fp8_e4m3 conversions in integer arithmetic, the engine's E8M0
@@ -116,9 +116,10 @@ def pairmin_bits(a, b):
 
 
 def _rsum_node(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    s = x + y
-    opp_inf = torch.isinf(x) & torch.isinf(y) & (torch.signbit(x) != torch.signbit(y))
-    return torch.where(opp_inf, torch.full_like(s, float("-inf")), s)
+    """rsum tree node: FP32 add (+inf + -inf = NaN), as npu_model's RtlNumerics.row_sum. The RTL's tree node
+    (AddRawFN1 in SumRedu.scala, invalidExc tied low at :123/:153; sign = OR) gives -inf for +inf + -inf;
+    npu_model (the oracle) gives NaN, so this follows npu_model."""
+    return x + y
 
 
 def rsum32_bits(bits32: torch.Tensor) -> torch.Tensor:
