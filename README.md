@@ -54,6 +54,29 @@ RMSE is measured per layer and aggregated across five components:
 
 ---
 
+## Chip numerics on the GPU (`fx_executor`)
+
+`fx_executor/` runs SmolVLA's exported phase graphs (the prefix over cameras and language, and each action-expert
+denoise step) node by node on the GPU, computing every node the way the Atlas chip does under atlascc-20261128's
+program: device nodes on GPU ports of the functional models in this repo (`funct_models_ipt`, `funct_models_vector`;
+CUDA kernels compiled with NVRTC by default, Triton as a fallback, bit-identical to each other), host nodes in IEEE
+binary32 in atlascc's order. It is checked word for word, with no tolerance, against atlascc's own `reference_eval`
+(npu_model b97b2f5 arithmetic): 0 mismatches on the full prefix (4.5 billion words per call, 3 camera frames) and on
+the denoise step (209 million words per call).
+
+Setup on top of the steps below:
+
+```bash
+scripts/fetch_fpex_model.sh   # the fpEX BF16 exp model (not tracked: fpEX has no license file), sha256-checked
+```
+
+- `fx_executor/README.md`: pieces, routes, arithmetic, backends, how to verify a bundle against `reference_eval`.
+- `fx_executor/tests/run_suite.sh`: every exactness gate, negative controls and speed in one command. Its data steps
+  read recorded captures and references (`SUITE_DEMO`, `SUITE_ATLASCC`, `NPU_MODEL_GIT`; see `suite.py`).
+- Closed loop in LIBERO (the simulator calls the executor over the chip link, every action computed on chip
+  numerics): `docs/numerics-gpu.md` in [ucb-ee290c/atlas-ft](https://github.com/ucb-ee290c/atlas-ft), which carries
+  this repo as a submodule.
+
 ## Requirements
 
 - Python >= 3.10
