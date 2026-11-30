@@ -108,14 +108,14 @@ __device__ __forceinline__ void zero(Mom& s) {
     for (int l = 0; l < LANES; ++l) s.m1[l] = s.m2[l] = 0.0f;
 }
 
-// x [R, W] BF16 words (uint16), one thread per row -> mean, rstd, offset (float32)
-extern "C" __global__ void ln_moments_kernel(const unsigned short* __restrict__ x, float* __restrict__ rstd_out,
+// x [R, W] binary32 rows (host_math_cc widens the BF16 source exactly first), one thread per row -> rstd, offset
+extern "C" __global__ void ln_moments_kernel(const float* __restrict__ x, float* __restrict__ rstd_out,
                                              float* __restrict__ offset_out, i64 R, i64 W, float eps) {
     const int vectors = (int)(W / (2 * LANES));
     const int chunks = (vectors + CHUNK - 1) / CHUNK;
     const int depth = chunks > 1 ? 32 - __clz(chunks - 1) : 0;
     for (i64 r = (i64)blockIdx.x * blockDim.x + threadIdx.x; r < R; r += (i64)gridDim.x * blockDim.x) {
-        const unsigned short* row = x + r * W;
+        const float* row = x + r * W;
         Mom stack[MAX_DEPTH];
         const int levels = depth > 1 ? depth : 1;
         for (int s = 0; s < levels; ++s) zero(stack[s]);
@@ -131,7 +131,7 @@ extern "C" __global__ void ln_moments_kernel(const unsigned short* __restrict__ 
                     const i64 start = (i64)(i * CHUNK + j) * 2 * LANES + h * LANES;
 #pragma unroll
                     for (int l = 0; l < LANES; ++l) {
-                        float v = __uint_as_float((unsigned)row[start + l] << 16);
+                        float v = row[start + l];
                         float delta = __fsub_rn(v, m1[l]);
                         m1[l] = fma32(delta, w, m1[l]);
                         m2[l] = fma32(delta, __fsub_rn(v, m1[l]), m2[l]);
@@ -157,7 +157,7 @@ extern "C" __global__ void ln_moments_kernel(const unsigned short* __restrict__ 
         int m0 = 0;
         float m1 = 0.0f, m2 = 0.0f;
         for (i64 k = (i64)vectors * 2 * LANES; k < W; ++k) {
-            float v = __uint_as_float((unsigned)row[k] << 16);
+            float v = row[k];
             float delta = __fsub_rn(v, m1);
             m0 += 1;
             m1 = __fadd_rn(m1, __fdiv_rn(delta, (float)m0));
@@ -181,14 +181,13 @@ extern "C" __global__ void ln_moments_kernel(const unsigned short* __restrict__ 
 }
 
 // out[r, k] = fma32(fma32(x[r, k], rstd[r], offset[r]), w[k], b[k])
-extern "C" __global__ void ln_apply_kernel(const unsigned short* __restrict__ x, const float* __restrict__ rstd,
+extern "C" __global__ void ln_apply_kernel(const float* __restrict__ x, const float* __restrict__ rstd,
                                            const float* __restrict__ offset, const float* __restrict__ w,
                                            const float* __restrict__ b, float* __restrict__ out, i64 R, i64 W) {
     const i64 n = R * W;
     for (i64 i = (i64)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (i64)gridDim.x * blockDim.x) {
         const i64 r = i / W, k = i % W;
-        float v = __uint_as_float((unsigned)x[i] << 16);
-        out[i] = fma32(fma32(v, rstd[r], offset[r]), w[k], b[k]);
+        out[i] = fma32(fma32(x[i], rstd[r], offset[r]), w[k], b[k]);
     }
 }
 

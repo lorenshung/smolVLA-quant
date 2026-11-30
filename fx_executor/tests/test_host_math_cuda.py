@@ -175,6 +175,10 @@ def check_layer_norm(g):
     w = torch.randn(15, 64, device=DEV, generator=g).to(torch.bfloat16)
     record("layer_norm 2 trailing dims [2,25,15,64] BF16 weight", HC.layer_norm_bf16(x, 2, w, None, 1e-5),
            HM.layer_norm_bf16(x, 2, w, None, 1e-5))
+    for W in (16, 720, 4097):                                     # binary32 sources (any value, not BF16-exact)
+        xf = torch.randn(40, W, device=DEV, generator=g) * 7 + 3
+        record(f"layer_norm binary32 source W={W}", HC.layer_norm_bf16(xf, 1, None, None, 1e-5),
+               HM.layer_norm_bf16(xf, 1, None, None, 1e-5))
     x = bf16_rows(30, 3 * 5 * 64, g, "randn").reshape(30, 3, 5, 64)
     wf, bf = torch.randn(3, 5, 64, device=DEV, generator=g), torch.randn(3, 5, 64, device=DEV, generator=g)
     record("layer_norm 3 trailing dims, f32 weight and bias", HC.layer_norm_bf16(x, 3, wf, bf, 1e-5),

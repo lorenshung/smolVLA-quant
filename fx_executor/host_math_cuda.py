@@ -40,14 +40,12 @@ def softmax_f32(x: torch.Tensor, dim: int) -> torch.Tensor:
 
 
 def layer_norm_bf16(x: torch.Tensor, n_trailing: int, weight=None, bias=None, eps=1e-5) -> torch.Tensor:
-    """host_math_cc.layer_norm_bf16 (BF16 source, binary32 result before packing)."""
-    if x.dtype != torch.bfloat16:
-        raise TypeError("layer_norm_bf16: BF16 source")
+    """host_math_cc.layer_norm_bf16 (binary32 result before packing); x widened to binary32 first, as there."""
     shape = x.shape
     W = 1
     for s in shape[len(shape) - n_trailing:]:
         W *= s
-    words = x.contiguous().view(torch.int16).reshape(-1, W)
+    words = x.to(F32).contiguous().reshape(-1, W)
     R = words.shape[0]
     w = (weight.to(F32).reshape(-1) if weight is not None else torch.ones(W, dtype=F32, device=x.device)).contiguous()
     b = (bias.to(F32).reshape(-1) if bias is not None else torch.zeros(W, dtype=F32, device=x.device)).contiguous()
