@@ -73,11 +73,13 @@ def _underflow_tail(sign, mant, biased):
     return torch.where(d != 0, 0, sign << 15)
 
 
-def _aligned_to_bf16(total, anchor, model47: bool = False):
+def _aligned_to_bf16(total, anchor, variant: str = "numba"):
     """_aligned_to_bf16 + _f64_to_bf16_rne, in integers. total int64 (already wrapped to int32 range).
-    model47=True: npu-model 47b8599 rtl_math.ipt_row (the arithmetic atlascc 3e52f0fd pins): a total with fewer than
+    variant "model47": npu-model 47b8599 rtl_math.ipt_row (the arithmetic atlascc 3e52f0fd pins): a total with fewer than
     8 significant bits is not normalised (its low 7 bits become the mantissa field) and an underflow gives +0
-    instead of the RTL underflow tail. npu-model 19caa5c moved to the numba behaviour."""
+    instead of the RTL underflow tail. npu-model 19caa5c moved to the numba behaviour. variant "b97b2f5" (npu-model
+    b97b2f5, pinned by atlascc 3e52f0fd's reference_eval): normalised as "numba", underflow +0 as "model47"."""
+    norm, pzero = variant != "model47", variant != "numba"
     sign = (total < 0).to(torch.int64)
     a = total.abs()
     _, L = torch.frexp(a.to(torch.float64))      # a == m * 2^L, m in [0.5, 1): L = bit length (exact)
@@ -85,7 +87,7 @@ def _aligned_to_bf16(total, anchor, model47: bool = False):
     unb = (L - 1) + anchor - 31
     s = L - 8
     sp = s.clamp(min=1)
-    top8 = torch.where(s <= 0, a if model47 else a << (-s).clamp(min=0), a >> s.clamp(min=0))
+    top8 = torch.where(s <= 0, a << (-s).clamp(min=0) if norm else a, a >> s.clamp(min=0))
     guard = torch.where(s > 0, (a >> (sp - 1)) & 1, 0)
     sticky = torch.where(s > 0, ((a & ((torch.ones_like(a) << (sp - 1)) - 1)) != 0).to(torch.int64), 0)
     top8 = top8 + (guard & (sticky | (top8 & 1)))
@@ -95,7 +97,7 @@ def _aligned_to_bf16(total, anchor, model47: bool = False):
     biased = unb + 127
     normal = (sign << 15) | (biased << 7) | (top8 & 0x7F)
     out = torch.where(biased >= 0xFF, torch.where(sign == 1, 0xFF7F, 0x7F7F),
-                      torch.where(biased <= 0, torch.zeros_like(normal) if model47 else
+                      torch.where(biased <= 0, torch.zeros_like(normal) if pzero else
                                   _underflow_tail(sign, top8 & 0x7F, biased), normal))
     return torch.where(a == 0, 0, out)
 
@@ -137,7 +139,7 @@ def _flush_bias(b):
     return torch.where((e == 0) | ((e == 0xF) & ((b & 7) == 7)), 0, b)
 
 
-def _tile_step(prod, psum, bias, addend_sel: int, out_e4m3: bool, scale_exp, model47: bool = False):
+def _tile_step(prod, psum, bias, addend_sel: int, out_e4m3: bool, scale_exp, variant: str = "numba"):
     """One compute_lanes_batch call for every (row, lane) at once.
     prod [M, N, V] int32 (LUT products); psum [M, N] int64 (previous tile word); bias [N] int64 E4M3 codes;
     scale_exp [N] int64. Returns [M, N] int64 output words."""
@@ -168,7 +170,7 @@ def _tile_step(prod, psum, bias, addend_sel: int, out_e4m3: bool, scale_exp, mod
     else:
         add = torch.zeros_like(anchor)
     total = _wrap32(prod_sum + add)
-    bf = _aligned_to_bf16(total, anchor, model47)
+    bf = _aligned_to_bf16(total, anchor, variant)
     s = _sanitize_bf16(bf)
     out = _bf16_to_e4m3(s, scale_exp) & 0xFF if out_e4m3 else s
     return out & 0xFFFF
@@ -190,10 +192,10 @@ def ipt_bits(a_codes: torch.Tensor, w_codes: torch.Tensor, b_codes: torch.Tensor
              variant: str = "numba") -> torch.Tensor:
     """a_codes [M, K] uint8, w_codes [N, K] uint8, b_codes [N] uint8 or None, scale_exp int or [N] -> [M, N] int32
     output words, as ipt_rtl_linear.__call__ builds y_bits (32 lanes per output tile; lanes are independent, so the
-    tiling over N does not change any lane's result). variant: "numba" (the audited lane model, default) or
-    "model47" (see _aligned_to_bf16)."""
-    if variant not in ("numba", "model47"):
-        raise ValueError(f"variant {variant!r}: 'numba' or 'model47'")
+    tiling over N does not change any lane's result). variant: "numba" (the audited lane model, default),
+    "model47" or "b97b2f5" (see _aligned_to_bf16)."""
+    if variant not in ("numba", "model47", "b97b2f5"):
+        raise ValueError(f"variant {variant!r}: 'numba', 'model47' or 'b97b2f5'")
     dev = a_codes.device
     M, K = a_codes.shape
     N = w_codes.shape[0]
@@ -218,7 +220,7 @@ def ipt_bits(a_codes: torch.Tensor, w_codes: torch.Tensor, b_codes: torch.Tensor
             prod = lut[idx]
             sel = (1 if b_codes is not None else 0) if t == 0 else 2
             step = _STEP if dev.type == "cuda" else _tile_step   # inductor's CPU codegen fails on this graph
-            psum = step(prod, psum, bias, sel, out_e4m3 and t == T - 1, se, variant == "model47")
+            psum = step(prod, psum, bias, sel, out_e4m3 and t == T - 1, se, variant)
         out[m0:m1] = psum.to(torch.int32)
     return out
 

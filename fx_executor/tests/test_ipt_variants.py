@@ -1,0 +1,65 @@
+"""IPT ports, all three variants, against npu-model's ipt_row and atlascc reference_eval's MXU1 integer chain.
+
+  model47  == npu-model 47b8599 rtl_math.ipt_row (chained over K32 tiles through the BF16 readout)
+  b97b2f5  == npu-model b97b2f5 rtl_math.ipt_row == reference_eval device.matmul_codes(unit="mxu1")
+  numba    == b97b2f5 except a signed zero on BF16 underflow (counted separately)
+and the Triton kernel == the torch port for every variant. Cases: random codes (including subnormal, NaN and 0x7F
+codes), Gaussian operands, ragged K, and tiles whose total cancels below 8 significant bits (where 47b8599 differs).
+
+Needs a git checkout of npu_model with both commits (NPU_MODEL_GIT) and atlascc's atlas-mlir python
+(ATLASCC_PY, default /scratch/lorenhung/atlascc-3e52f0f/src/atlas-mlir/python).
+Run: CUDA_VISIBLE_DEVICES=0 python -m fx_executor.tests.test_ipt_variants
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+import numpy as np
+import torch
+
+from funct_models_ipt.ipt_torch.test_ipt_vs_npu_model import cases, load_rtl_math, ref_bits
+
+sys.path.insert(0, os.environ.get("ATLASCC_PY", "/scratch/lorenhung/atlascc-3e52f0f/src/atlas-mlir/python"))
+from atlas_mlir_native.reference_eval import device as ref_device  # noqa: E402
+
+
+def main():
+    from funct_models_ipt.ipt_torch import ipt_bits as torch_bits
+    from funct_models_ipt.ipt_triton import ipt_bits as triton_bits
+    npu = {"model47": load_rtl_math("47b8599"), "b97b2f5": load_rtl_math("b97b2f5")}
+    rng = np.random.default_rng(7)
+    all_cases = list(cases(np.random.default_rng(1)))
+    all_cases.append(("randn M40 K720 N96", *[np.asarray(x) for x in (
+        __import__("funct_models_ipt.e4m3_input", fromlist=["x"]).float_to_e4m3_bytes_np(rng.standard_normal((40, 720))),
+        __import__("funct_models_ipt.e4m3_input", fromlist=["x"]).float_to_e4m3_bytes_np(rng.standard_normal((96, 720)) * 0.05))]))
+    rows, bad = [], 0
+    for name, a, w in all_cases:
+        a = np.asarray(a, np.uint8)
+        w = np.asarray(w, np.uint8)
+        refs = {v: ref_bits(m, a, w) for v, m in npu.items()}
+        refs["reference_eval"] = ref_device.matmul_codes(a, w.T.copy(), unit="mxu1").astype(np.int64)
+        row = {"case": name, "words": int(a.shape[0] * w.shape[0]),
+               "npu47_vs_b97_differ": int((refs["model47"] != refs["b97b2f5"]).sum()),
+               "b97_vs_reference_eval": int((refs["b97b2f5"] != refs["reference_eval"]).sum())}
+        bad += row["b97_vs_reference_eval"]
+        ta, tw = torch.tensor(a, device="cuda"), torch.tensor(w, device="cuda")
+        for v in ("model47", "b97b2f5", "numba"):
+            got = triton_bits(ta, tw, variant=v).cpu().numpy().astype(np.int64) & 0xFFFF
+            tor = torch_bits(ta, tw, variant=v).cpu().numpy().astype(np.int64) & 0xFFFF
+            row[f"{v}_triton_vs_torch"] = int((got != tor).sum())
+            ref = refs["model47" if v == "model47" else "b97b2f5"]
+            diff = got != ref
+            sz = diff & (((got | ref) & 0x7FFF) == 0)
+            row[f"{v}_mismatch"] = int((diff & ~sz).sum()) + (int(sz.sum()) if v != "numba" else 0)
+            row[f"{v}_signed_zero_only"] = int(sz.sum()) if v == "numba" else 0
+            bad += row[f"{v}_mismatch"] + row[f"{v}_triton_vs_torch"]
+        rows.append(row)
+        print(json.dumps(row), flush=True)
+    print(json.dumps({"cases": len(rows), "words": sum(r["words"] for r in rows), "failures": bad}))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

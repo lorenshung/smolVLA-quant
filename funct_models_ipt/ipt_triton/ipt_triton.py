@@ -25,10 +25,14 @@ import triton
 import triton.language as tl
 
 SENTINEL = -1024
+# NORM: a tile total shorter than 8 significant bits is normalised; PZERO: BF16 underflow gives +0 (else the lane
+# model's signed underflow tail).
+VARIANTS = {"numba": dict(NORM=True, PZERO=False), "model47": dict(NORM=False, PZERO=True),
+            "b97b2f5": dict(NORM=True, PZERO=True)}
 
 
 @triton.jit
-def _to_bf16_word(total, anchor, MODEL47: tl.constexpr):
+def _to_bf16_word(total, anchor, NORM: tl.constexpr, PZERO: tl.constexpr):
     """_aligned_to_bf16 + _f64_to_bf16_rne + _underflow_tail, then _sanitize_bf16. total int32 (|total| < 2^31)."""
     sign = (total < 0).to(tl.int32)
     a = tl.abs(total)
@@ -39,7 +43,7 @@ def _to_bf16_word(total, anchor, MODEL47: tl.constexpr):
     s = L - 8
     sl = tl.minimum(tl.maximum(-s, 0), 31)
     sr = tl.minimum(tl.maximum(s, 0), 31)
-    if MODEL47:
+    if not NORM:
         top8 = tl.where(s <= 0, a, a >> sr)      # npu-model 47b8599: short totals are not normalised
     else:
         top8 = tl.where(s <= 0, a << sl, a >> sr)
@@ -57,8 +61,8 @@ def _to_bf16_word(total, anchor, MODEL47: tl.constexpr):
     sig9 = (((e >> 6) != 0).to(tl.int32) << 7) | mant
     d = ((sig9 >> 1) >> ((1 - (e & 7)) & 7)) & 0x7F
     tail = tl.where(d != 0, 0, sign << 15)
-    if MODEL47:
-        tail = tail * 0                          # npu-model 47b8599: underflow gives +0
+    if PZERO:
+        tail = tail * 0                          # npu-model 47b8599 and b97b2f5: underflow gives +0
     normal = (sign << 15) | (biased << 7) | mant
     sat = tl.where(sign == 1, 0xFF7F, 0x7F7F)
     w = tl.where(biased >= 0xFF, sat, tl.where(biased <= 0, tail, normal))
@@ -89,10 +93,15 @@ def _bf16_to_e4m3(bits, se):
 
 
 @triton.jit
-def ipt_kernel(A, W, SEED, SE, OUT, M, N, K, T, sam, swn, som,
-               OUT_E4M3: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, V: tl.constexpr, MODEL47: tl.constexpr):
+def ipt_kernel(A, W, SEED, SE, OUT, M, N, K, T, sam, swn, som, sab, swb, sob,
+               OUT_E4M3: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, V: tl.constexpr, NORM: tl.constexpr,
+               PZERO: tl.constexpr):
     pid_m = tl.program_id(0)
     pid_n = tl.program_id(1)
+    pid_b = tl.program_id(2).to(tl.int64)          # batch (attention heads); strides 0 for a single matrix
+    A += pid_b * sab
+    W += pid_b * swb
+    OUT += pid_b * sob
     rm = pid_m * BM + tl.arange(0, BM)
     rn = pid_n * BN + tl.arange(0, BN)
     rk = tl.arange(0, V)
@@ -135,7 +144,7 @@ def ipt_kernel(A, W, SEED, SE, OUT, M, N, K, T, sam, swn, som,
                         tl.where(prs >= 0, full >> tl.minimum(tl.maximum(prs, 0), 31),
                                  tl.where(prs > -32, full << tl.minimum(tl.maximum(-prs, 0), 31), 0)))
         padd = tl.where(pzero, 0, tl.where(((p >> 15) & 1) == 1, -pmag, pmag))
-        psum = _to_bf16_word(prod_sum + padd, anchor, MODEL47)
+        psum = _to_bf16_word(prod_sum + padd, anchor, NORM, PZERO)
     if OUT_E4M3:
         se = tl.load(SE + rn, mask=mn, other=0)
         psum = _bf16_to_e4m3(psum, se[None, :]) & 0xFF
@@ -158,9 +167,11 @@ def bias_seed(b_codes: torch.Tensor | None, n: int, device) -> torch.Tensor:
 def ipt_bits(a_codes: torch.Tensor, w_codes: torch.Tensor, b_codes: torch.Tensor | None = None, scale_exp=0,
              out_e4m3: bool = False, block_m: int = 2, vec_len: int = 32, variant: str = "numba") -> torch.Tensor:
     """Same contract as funct_models_ipt.ipt_torch.ipt_bits: [M, K] x [N, K] uint8 codes -> [M, N] int32 words.
-    variant "numba" (audited lane model, default) or "model47" (npu-model 47b8599, what atlascc 3e52f0fd pins)."""
-    if variant not in ("numba", "model47"):
-        raise ValueError(f"variant {variant!r}: 'numba' or 'model47'")
+    variant "numba" (audited lane model, default), "model47" (npu-model 47b8599, named by atlascc 3e52f0fd's MXU1
+    policy) or "b97b2f5" (npu-model b97b2f5, which atlascc 3e52f0fd's reference_eval pins: short totals normalised
+    as in "numba", underflow +0 as in "model47")."""
+    if variant not in VARIANTS:
+        raise ValueError(f"variant {variant!r}: one of {sorted(VARIANTS)}")
     dev = a_codes.device
     a = a_codes.contiguous().view(torch.uint8) if a_codes.dtype != torch.uint8 else a_codes.contiguous()
     w = w_codes.contiguous().view(torch.uint8) if w_codes.dtype != torch.uint8 else w_codes.contiguous()
@@ -171,8 +182,28 @@ def ipt_bits(a_codes: torch.Tensor, w_codes: torch.Tensor, b_codes: torch.Tensor
     se = torch.as_tensor(scale_exp, dtype=torch.int32, device=dev).expand(N).contiguous()
     out = torch.empty(M, N, dtype=torch.int32, device=dev)
     grid = (triton.cdiv(M, block_m), triton.cdiv(N, 32))
-    ipt_kernel[grid](a, w, seed, se, out, M, N, K, T, a.stride(0), w.stride(0), out.stride(0),
-                     OUT_E4M3=bool(out_e4m3), BM=block_m, BN=32, V=vec_len, MODEL47=variant == "model47")
+    ipt_kernel[grid](a, w, seed, se, out, M, N, K, T, a.stride(0), w.stride(0), out.stride(0), 0, 0, 0,
+                     OUT_E4M3=bool(out_e4m3), BM=block_m, BN=32, V=vec_len, **VARIANTS[variant])
+    return out
+
+
+def ipt_bits_batched(a_codes: torch.Tensor, w_codes: torch.Tensor, variant: str = "numba", block_m: int = 2,
+                     vec_len: int = 32) -> torch.Tensor:
+    """[B, M, K] x [B, N, K] uint8 codes -> [B, M, N] int32 BF16 readout words, no bias, BF16 pop: ipt_bits on each
+    batch entry, in one launch (grid axis 2)."""
+    if variant not in VARIANTS:
+        raise ValueError(f"variant {variant!r}: one of {sorted(VARIANTS)}")
+    a = a_codes.contiguous().view(torch.uint8) if a_codes.dtype != torch.uint8 else a_codes.contiguous()
+    w = w_codes.contiguous().view(torch.uint8) if w_codes.dtype != torch.uint8 else w_codes.contiguous()
+    B, M, K = a.shape
+    N = w.shape[1]
+    T = (K + vec_len - 1) // vec_len
+    seed = torch.zeros(N, dtype=torch.int32, device=a.device)
+    out = torch.empty(B, M, N, dtype=torch.int32, device=a.device)
+    grid = (triton.cdiv(M, block_m), triton.cdiv(N, 32), B)
+    ipt_kernel[grid](a, w, seed, seed, out, M, N, K, T, a.stride(1), w.stride(1), out.stride(1),
+                     a.stride(0), w.stride(0), out.stride(0),
+                     OUT_E4M3=False, BM=block_m, BN=32, V=vec_len, **VARIANTS[variant])
     return out
 
 
