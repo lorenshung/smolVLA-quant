@@ -186,6 +186,15 @@ class Executor:
             return H.binary(BINARY[t], args[0], args[1], alpha=alpha)
         return self.layout(t, args, kwargs)
 
+    def _fused(self):
+        """softmax_f32 / layer_norm_bf16 provider: the fused CUDA kernels (host_math_cuda) on the CUDA backend, the
+        torch versions (host_math_cc, one launch per step) on the Triton backend. Bit-identical
+        (tests/test_host_math_cuda.py)."""
+        if self.dev.backend == "cuda" and self.device.type == "cuda":
+            from . import host_math_cuda
+            return host_math_cuda
+        return HM
+
     def cc1128(self, t, args, kwargs, routes, execution, route):
         """atlascc-20261128 routes that differ from 3e52f0fd's: host binary32 composites (reference_eval host.py,
         ported in host_math_cc) and promoted source arithmetic composed as numerical stages (reference_eval
@@ -213,7 +222,7 @@ class Executor:
                 req = args[2] if len(args) > 2 else kwargs.get("dtype")
                 if req is not None:
                     dt = tdtype(req)
-            return H.pack(HM.softmax_f32(x, args[1]), dt)
+            return H.pack(self._fused().softmax_f32(x, args[1]), dt)
         if t == "aten.silu.default":
             self.dev.require(torch.isfinite(x.float()), "source SiLU is qualified for finite inputs")
             return H.pack(HM.silu_f32(x), x.dtype)
@@ -229,7 +238,7 @@ class Executor:
             eps = args[4] if len(args) > 4 else kwargs.get("eps", 1e-5)
             if list(x.shape[x.dim() - len(shape):]) != shape:
                 raise DomainError("normalization shape must match trailing source dimensions")
-            return H.pack(HM.layer_norm_bf16(x, len(shape), w, b, eps), torch.bfloat16)
+            return H.pack(self._fused().layer_norm_bf16(x, len(shape), w, b, eps), torch.bfloat16)
         if t == "aten.mean.dim":
             keep = args[2] if len(args) > 2 else kwargs.get("keepdim", False)
             if x.dtype != torch.float32 or kwargs.get("dtype") is not None:

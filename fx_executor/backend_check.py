@@ -9,6 +9,10 @@
            inputs other than the capture's shows that every kernel is in the graph (a kernel launched off the
            capture stream would leave A's values behind).
 
+  cross    CAPTURE ROUTES INPUTS.npz OUT.json
+           the phase free-running on the Triton backend and on the CUDA backend: every node's result words compared
+           (sha256 per node), for phases with no reference dump yet (the prefix)
+
 --backend triton|cuda selects the kernels (default: $FX_KERNEL_BACKEND or device_ops.DEFAULT_BACKEND). Exit 0 only
 when every word matches. --block-triton makes any import of Triton fail (proof the CUDA path does not use it).
 """
@@ -103,11 +107,44 @@ def graph(a):
     return res, out
 
 
+def node_digests(a, routes, inputs_npz, backend):
+    """Run the phase once on `backend`; {node id: (words, sha256 of every result's raw words)}."""
+    ex = Executor(a.capture, routes, program=a.program, backend=backend)
+    d = inputs_from_arrays(ex, npz_arrays(inputs_npz))
+    out = {}
+
+    def observer(node, value):
+        vals = value if isinstance(value, (tuple, list)) else [value]
+        if not all(isinstance(v, torch.Tensor) for v in vals):
+            return
+        raws = [to_numpy_raw(v) for v in vals]
+        out[node["id"]] = (sum(r.size for r in raws), sha(raws))
+
+    with torch.no_grad():
+        ex.run(inputs=d, observer=observer, keep_env=False)
+    torch.cuda.synchronize()
+    return out, backend_info(ex)
+
+
+def cross(a):
+    routes, inputs_npz, out = map(Path, a.rest)
+    t, ti = node_digests(a, routes, inputs_npz, "triton")
+    c, ci = node_digests(a, routes, inputs_npz, "cuda")
+    differ = [k for k in t if k in c and t[k][1] != c[k][1]]
+    res = {"mode": "cross", "capture": str(a.capture), "routes": str(routes), "inputs": str(inputs_npz),
+           "nodes_compared": len(set(t) & set(c)), "words_compared": int(sum(t[k][0] for k in t if k in c)),
+           "nodes_differing": len(differ), "words_in_differing_nodes": int(sum(t[k][0] for k in differ)),
+           "first_differing": differ[:10], "only_one_side": sorted(set(t) ^ set(c))[:10],
+           "backend_triton": ti, "backend_cuda": ci}
+    res["ok"] = not differ and set(t) == set(c) and bool(t)
+    return res, out
+
+
 def main():
     if "--block-triton" in sys.argv:
         sys.modules["triton"] = None                            # any `import triton` now raises ImportError
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("mode", choices=["expected", "graph"])
+    ap.add_argument("mode", choices=["expected", "graph", "cross"])
     ap.add_argument("capture", type=Path)
     ap.add_argument("rest", nargs="+")
     ap.add_argument("--a", nargs=2, metavar=("REF", "INPUTS"))
@@ -116,7 +153,7 @@ def main():
     ap.add_argument("--program", default="cc1128", choices=["3e52f0fd", "cc1128"])
     ap.add_argument("--block-triton", action="store_true")
     a = ap.parse_args()
-    res, out = expected(a) if a.mode == "expected" else graph(a)
+    res, out = {"expected": expected, "graph": graph, "cross": cross}[a.mode](a)
     res["triton_blocked"] = a.block_triton
     res["program"] = a.program
     out.parent.mkdir(parents=True, exist_ok=True)
