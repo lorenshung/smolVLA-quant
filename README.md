@@ -21,11 +21,13 @@ bundle from atlas-torchao's FP8 export. Run from the repo root.
 ```bash
 scripts/fetch_fpex_model.sh                                  # once: the fpEX exp model (not tracked)
 CC=/bwrcq/scratch/reednicolas/atlascc-20261128               # atlascc install (BWRC path)
-atl() { env -i HOME=$HOME PATH=/usr/bin:/bin bash -c "source $CC/activate && $*"; }
 
-atl atlascc deploy BUNDLE -o DEPLOY                                       # 1. compile (CPU)
-atl python3 -B fx_executor/refeval/run_ref_cc.py DEPLOY REF               # 2. routes + reference (CPU)
-python -m fx_executor.verify run DEPLOY/capture REF out.json --program cc1128   # 3. run on GPU, compare
+# 1. compile (CPU; atlascc runs in a clean env so your venv does not leak in)
+env -i HOME=$HOME PATH=/usr/bin:/bin bash -c "source $CC/activate && atlascc deploy BUNDLE -o DEPLOY"
+# 2. routes + reference (CPU)
+env -i HOME=$HOME PATH=/usr/bin:/bin bash -c "source $CC/activate && python3 -B fx_executor/refeval/run_ref_cc.py DEPLOY REF"
+# 3. run on the GPU and compare
+python -m fx_executor.verify run DEPLOY/capture REF out.json --program cc1128
 ```
 
 Pass: `mismatched_words`, `nodes_with_mismatch` and `problems` are all 0 in `out.json`. The exit code is 1 because of
