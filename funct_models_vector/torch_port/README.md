@@ -1,4 +1,4 @@
-# GPU vector engine (torch port and Triton kernels)
+# GPU vector engine (torch port, Triton and CUDA kernels)
 
 GPU versions of the vector-engine functional model in `funct_models_vector/`. Every lane
 instruction gives the same BF16 bits as the Python lane boxes (`VectorEngineModel.execute`),
@@ -8,7 +8,8 @@ and runs thousands of times faster.
 |---|---|---|
 | `TorchLanes` (`vec_torch.py`) | readable port; `execute(op, a, b, imm, scale_e8m0, row_idx)` on BF16 bit patterns (uint16 values in int32 tensors), vectorized over leading dims | any |
 | `TritonLanes` (`vec_triton.py`) | the same instructions as Triton kernels | CUDA |
-| `TorchVectorRTLFunctions`, `TritonVectorRTLFunctions` | drop-ins for `VectorRTLFunctions` (float tensors in and out), usable as `functional_model` in `patch_vector_ops`; `make_vector_functional_model(name)` builds one by name | any / CUDA |
+| `CudaLanes` (`vec_cuda.py`, `vec_cuda.cu`) | the Triton kernels ported line for line to CUDA C++, compiled at runtime by NVRTC (`nvrtc_kernels`); also `pack_e4m3` (fx_executor's grouped FP8 pack) | CUDA |
+| `TorchVectorRTLFunctions`, `TritonVectorRTLFunctions`, `CudaVectorRTLFunctions` | drop-ins for `VectorRTLFunctions` (float tensors in and out), usable as `functional_model` in `patch_vector_ops`; `make_vector_functional_model(name)` builds one by name | any / CUDA |
 | `ReferenceLanes` (`reference.py`) | the Python lane boxes behind the same `execute` API, for tests | CPU |
 | `sequences.py` | the instruction sequences atlascc emits for SmolVLA (rsqrt, SiLU, masked softmax per row block, tiled row sum and the planned mean, exponent restoration, activation FP8 pack), written over any of the lanes objects | any |
 | `atlascc_reference.py` | atlascc's `reference_eval` per op, beside `sequences.py`, for the bit comparison below | CPU |
@@ -39,7 +40,9 @@ pack/unpack; col reduces and vli use the torch port.
 - **fp8pack / fp8unpack** are the `fp8_e4m3` conversions in integer arithmetic, with the
   engine's E8M0 clamp and the slot layout.
 - Triton kernels compile with `enable_fp_fusion=False`, so no FMA contraction. FP32
-  subnormals are kept, which the tests cover.
+  subnormals are kept, which the tests cover. The CUDA kernels compile with `-fmad=false
+  -ftz=false` and use `__fadd_rn` / `__fsub_rn` / `__fmul_rn`; `rsum` runs one warp per row
+  with an xor-shuffle tree whose node operands are ordered exactly as the adjacent-pair tree.
 
 The float adapters convert inputs exactly as `VectorRTLFunctions` does (RNE to BF16,
 canonical NaN). For `bfloat16` tensors they return the output bits as they are, so a NaN
@@ -49,6 +52,12 @@ output is 0x7FC0.
 
     PYTHONPATH=. python -m pytest -q funct_models_vector/torch_port/test_vec_port.py     # 104 tests, about 10 s
     PYTHONPATH=. python experiments/gpu_port/vector/vector_bitexact.py out.json                 # full sweep, about 203M cases
+    PYTHONPATH=. python -m funct_models_vector.torch_port.test_vec_cuda [--out r.json]         # CUDA vs Triton vs torch, about 20 s
+
+`test_vec_cuda` compares the CUDA kernels with the Triton kernels and the torch port, exhaustively where the input
+space allows: all 2^32 BF16 pairs for add / sub / mul / pairmax / pairmin, all 2^16 codes for every unary table and
+input dtype, FP8 pack / unpack over all 2^16 words or slots x 256 scales, the grouped pack over all words x shifts
+-160..160, plus random and edge rows for the reduces (22.4G words per pair, 0 mismatches).
 
 The full sweep checks, against `VectorEngineModel.execute`:
 - every unary op on all 65536 inputs, against a reference rebuilt with shuffled lane
