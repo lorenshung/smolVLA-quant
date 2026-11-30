@@ -35,8 +35,8 @@ pack/unpack; col reduces and vli use the torch port.
   range, where it is the same single rounding. Then BF16 RNE on the FP32 bits.
 - **max / min** use the RTL's sign-magnitude order on the bits. It is a total order, so the
   tree order does not matter.
-- **rsum** follows the engine's adjacent-pair FP32 tree (+inf + -inf = -inf at a node), then
-  RNE to BF16.
+- **rsum** follows the engine's adjacent-pair FP32 tree, then RNE to BF16. A node adds in plain FP32, so
+  +inf + -inf is NaN (0x7FC0), as npu_model's `row_sum`; the RTL's node gives -inf there (AddRawFN1, `SumRedu.scala`).
 - **fp8pack / fp8unpack** are the `fp8_e4m3` conversions in integer arithmetic, with the
   engine's E8M0 clamp and the slot layout.
 - Triton kernels compile with `enable_fp_fusion=False`, so no FMA contraction. FP32

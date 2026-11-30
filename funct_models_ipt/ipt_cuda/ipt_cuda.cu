@@ -7,7 +7,9 @@
 //
 // Variants (template flags, one extern "C" kernel each):
 //   NORM   a tile total shorter than 8 significant bits is normalised (numba, b97b2f5); else used as is (model47)
-//   PZERO  BF16 underflow gives +0 (model47, b97b2f5); else the lane model's signed underflow tail (numba)
+//   PZERO  BF16 underflow gives +0, as npu_model's ipt_row does; set for every variant. Without it: the lane
+//          model's signed underflow tail, which the RTL can give (-0 on a negative total; FPUtils.alignedIntToIEEE,
+//          AnchorAccumulationTree.scala:126-129). No variant selects it.
 //   E4M3   OutE4M3 pop at the last tile with the per-lane E8M0 shift clamped to [-128, 127]
 
 typedef unsigned char u8;
@@ -45,7 +47,7 @@ __device__ __forceinline__ int to_bf16_word(int total, int anchor) {
     int sig9 = (((e >> 6) != 0 ? 1 : 0) << 7) | mant;
     int d = ((sig9 >> 1) >> ((1 - (e & 7)) & 7)) & 0x7F;
     int tail = d != 0 ? 0 : (sign << 15);
-    if (PZERO) tail = 0;                           // npu-model 47b8599 and b97b2f5: underflow gives +0
+    if (PZERO) tail = 0;                           // npu-model ipt_row (every variant): underflow gives +0
     int normal = (sign << 15) | (int)((u32)biased << 7) | mant;   // selected only for biased in [1, 254]
     int sat = sign == 1 ? 0xFF7F : 0x7F7F;
     int w = biased >= 0xFF ? sat : (biased <= 0 ? tail : normal);
@@ -156,6 +158,6 @@ __device__ __forceinline__ void ipt_body(const u8* __restrict__ A, const u8* __r
     IPT_KERNEL(ipt_##V##_bf16_bm2, 2, NORM, PZERO, false)                                                        \
     IPT_KERNEL(ipt_##V##_e4m3_bm2, 2, NORM, PZERO, true)
 
-IPT_VARIANT(numba, true, false)
+IPT_VARIANT(numba, true, true)
 IPT_VARIANT(model47, false, true)
 IPT_VARIANT(b97b2f5, true, true)

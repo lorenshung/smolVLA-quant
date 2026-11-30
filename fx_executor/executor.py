@@ -98,14 +98,14 @@ def _args(args, kwargs, names, defaults=None):
 
 
 class Executor:
-    def __init__(self, capture: Path, routes: Path | dict, device="cuda", variant="b97b2f5", strict_exponents=True,
+    def __init__(self, capture: Path, routes: Path | dict, device="cuda", variant="b97b2f5",
                  softmax_span=80, guarded_softmax=False, softmax_rowmax=48.0, program="3e52f0fd", backend=None):
         self.program = program                    # "cc1128": atlascc-20261128's selected program (host f32 ops)
         self.capture = Path(capture)
         self.device = torch.device(device)
         self.nodes, self.frecord = load_graph(self.capture)
         self.routes = json.loads(Path(routes).read_text()) if not isinstance(routes, dict) else routes
-        self.dev = Device(variant=variant, strict_exponents=strict_exponents, softmax_span=softmax_span,
+        self.dev = Device(variant=variant, softmax_span=softmax_span,
                           guarded_softmax=guarded_softmax, softmax_rowmax=softmax_rowmax, backend=backend)
         self.constants = None
 
@@ -131,8 +131,6 @@ class Executor:
             d["guarded_softmax"] = True
         if self.dev.softmax_rowmax != 48:
             d["softmax_rowmax"] = self.dev.softmax_rowmax
-        if not self.dev.strict_exponents:
-            d["exponent_range_unchecked"] = True
         return d
 
     def downstream(self, seeds):
